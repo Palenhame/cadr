@@ -10,6 +10,8 @@ import {
   parseGigaChatFilterVerdict,
   parseGigaChatIntent,
   parseGigaChatQueryExpansion,
+  resolveGigaChatCaBundle,
+  sanitizeCanonicalTitle,
   searchVideosWithGigaChat,
 } from './gigachatSearch.ts';
 
@@ -800,4 +802,101 @@ test('formatGigaChatError maps auth, quota, and network failures to readable Rus
   assert.match(formatGigaChatError(new Error('HTTP 401 unauthorized')), /GIGACHAT_AUTH_KEY/);
   assert.match(formatGigaChatError(new Error('HTTP 429 quota exceeded')), /лимит/i);
   assert.match(formatGigaChatError(new Error('GigaChat timeout')), /подключиться/i);
+});
+
+test('resolveGigaChatCaBundle loads bundled Russian Trusted CA certs alongside Node roots by default', () => {
+  const bundle = resolveGigaChatCaBundle('');
+  assert.ok(Array.isArray(bundle));
+  assert.ok(bundle.length > 1);
+  assert.match(bundle[bundle.length - 1], /-----BEGIN CERTIFICATE-----/);
+});
+
+test('sanitizeCanonicalTitle strips descriptive parentheticals so free-form queries never reject real videos', () => {
+  assert.equal(sanitizeCanonicalTitle('Шерлок (современный)'), 'Шерлок');
+  assert.equal(sanitizeCanonicalTitle('Шерлок (телесериал, BBC, 2010–2017)'), 'Шерлок');
+  assert.equal(sanitizeCanonicalTitle('Финес и Ферб (мультсериал)'), 'Финес и Ферб');
+
+  const intent = parseGigaChatIntent(
+    JSON.stringify({
+      contentType: 'series',
+      canonicalTitle: 'Шерлок (современный)',
+      originalTitle: 'Sherlock (TV Series)',
+      didYouMean: ['Шерлок (современный)', 'Элементарно'],
+      searchQueries: ['Шерлок сериал'],
+    }),
+    'сериал с шерлоком холмсом современный',
+    'priority',
+  );
+  assert.equal(intent.canonicalTitle, 'Шерлок');
+  assert.equal(intent.originalTitle, 'Sherlock');
+  assert.deepEqual(intent.didYouMean, ['Шерлок', 'Элементарно']);
+});
+
+test('ensureBalancedMultiSourceResults for cartoon series keeps BOTH all-episodes (ranked higher) and individual episodes (below)', () => {
+  const candidates: VideoSearchResult[] = [
+    {
+      id: 'vk_all_s1',
+      title: 'Финес и Ферб. 1 сезон. Все серии',
+      url: 'https://vkvideo.ru/video-1_1',
+      platform: 'vk',
+      channel: 'Анимация',
+      duration: '9:22:54',
+      durationSeconds: 33774,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'rt_plst_pf',
+      title: 'Финес и Ферб — все серии',
+      url: 'https://rutube.ru/plst/999001/',
+      platform: 'rutube',
+      channel: 'Плейлист Rutube · 45 сер.',
+      duration: '45 сер.',
+      episodesCount: 45,
+      hasEpisodes: true,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_ep1',
+      title: 'Финес и Ферб 1 сезон 1 серия',
+      url: 'https://vkvideo.ru/video-1_2',
+      platform: 'vk',
+      channel: 'Анимация',
+      duration: '11:20',
+      durationSeconds: 680,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'rt_ep2',
+      title: 'Финес и Ферб 1 сезон 2 серия',
+      url: 'https://rutube.ru/video/11112222333344445555666677778888/',
+      platform: 'rutube',
+      channel: 'МультКлуб',
+      duration: '11:05',
+      durationSeconds: 665,
+      downloadableHint: 'extractor',
+    },
+  ];
+
+  // Even if GigaChat only kept the giant marathon compilation, rescue BOTH playlist AND individual episodes!
+  const balanced = ensureBalancedMultiSourceResults({
+    kept: [candidates[0]],
+    candidates,
+    query: 'финис и ферб',
+    canonicalTitle: 'Финес и Ферб',
+    originalTitle: 'Phineas and Ferb',
+    contentType: 'cartoon',
+    scope: 'priority',
+  });
+
+  const ids = balanced.map((r) => r.id);
+  assert.ok(ids.includes('rt_plst_pf'));
+  assert.ok(ids.includes('vk_all_s1'));
+  assert.ok(ids.includes('vk_ep1'));
+  assert.ok(ids.includes('rt_ep2'));
+
+  // Playlist & "все серии" MUST rank above individual episodes!
+  assert.equal(ids[0], 'rt_plst_pf');
+  assert.equal(ids[1], 'vk_all_s1');
+  assert.ok(ids.indexOf('vk_all_s1') < ids.indexOf('vk_ep1'));
+  assert.ok(ids.indexOf('vk_all_s1') < ids.indexOf('rt_ep2'));
 });

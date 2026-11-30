@@ -187,7 +187,8 @@ export async function searchVkVideoDirect(
   if (options.includeAllEpisodesVariant && catalogQuery) {
     addQ(`${videoQuery} все серии`);
     addQ(catalogQuery, { longer: 1800, hd: true });
-  } else if (options.includeEpisodeVariant && catalogQuery && !/сери/i.test(videoQuery)) {
+  }
+  if (options.includeEpisodeVariant && catalogQuery && !/сери/i.test(videoQuery)) {
     addQ(`${videoQuery} 1 серия`);
   }
   if (options.includeLongHdVariant && catalogQuery) {
@@ -265,13 +266,24 @@ async function fetchRutubeOnce(
 /**
  * Direct Rutube public search API (0 LLM tokens).
  */
+export interface RutubeDirectSearchOptions {
+  includeMovieVariant?: boolean;
+  includeAllEpisodesVariant?: boolean;
+  includeEpisodeVariant?: boolean;
+}
+
 export async function searchRutubeDirect(
   videoQuery: string,
   catalogQuery: string,
   limit = 24,
   rawQuery?: string,
-  includeMovieVariant = false,
+  includeMovieOrOptions: boolean | RutubeDirectSearchOptions = false,
 ): Promise<ScoredCandidate[]> {
+  const opts: RutubeDirectSearchOptions =
+    typeof includeMovieOrOptions === 'boolean'
+      ? { includeMovieVariant: includeMovieOrOptions }
+      : includeMovieOrOptions;
+
   const querySet = new Set<string>([videoQuery]);
   if (catalogQuery && catalogQuery !== videoQuery) {
     querySet.add(catalogQuery);
@@ -279,7 +291,13 @@ export async function searchRutubeDirect(
   if (rawQuery && rawQuery.trim() && rawQuery.trim() !== videoQuery) {
     querySet.add(rawQuery.trim());
   }
-  if (includeMovieVariant && catalogQuery && !/(?:фильм|мультфильм|сери)/i.test(catalogQuery)) {
+  if (opts.includeAllEpisodesVariant && catalogQuery && !/все\s+сери/i.test(videoQuery)) {
+    querySet.add(`${videoQuery} все серии`);
+  }
+  if (opts.includeEpisodeVariant && catalogQuery && !/сери/i.test(videoQuery)) {
+    querySet.add(`${videoQuery} 1 серия`);
+  }
+  if (opts.includeMovieVariant && catalogQuery && !/(?:фильм|мультфильм|сери)/i.test(catalogQuery)) {
     querySet.add(`${catalogQuery} фильм`);
   }
 
@@ -1036,14 +1054,20 @@ export interface DirectMultiSearchResult {
 export async function runDirectMultiSearch(
   query: string,
   scope: SearchScope,
+  options?: { inferredMediaType?: import('../src/shared/types.ts').MediaContentType },
 ): Promise<DirectMultiSearchResult> {
   const correctedQuery = await spellcheckQuery(query);
   const effectiveQuery = correctedQuery ?? query;
   const analyzed = analyzeSearchQuery(effectiveQuery);
   const { videoQuery, catalogQuery } = analyzed;
+  const inferredType = options?.inferredMediaType;
+  const isNonAnimeInferred =
+    inferredType === 'series' || inferredType === 'movie' || inferredType === 'cartoon';
   const wantsLongMovies = !analyzed.wantsMetaVideo && !analyzed.episodeNumber;
-  const dmMinMinutes = analyzed.wantsMetaVideo ? 0 : 10;
-  const ptMinSeconds = analyzed.wantsMetaVideo ? 0 : 480;
+  const wantsExplicitMovieOnly = /(?:^|[^a-zа-я0-9])фильм(?=$|[^a-zа-я0-9])/i.test(analyzed.normalized);
+  const canHaveEpisodes = !analyzed.wantsMetaVideo && !analyzed.episodeNumber && !wantsExplicitMovieOnly;
+  const dmMinMinutes = analyzed.wantsMetaVideo ? 0 : 8;
+  const ptMinSeconds = analyzed.wantsMetaVideo ? 0 : 300;
 
   const tasks: Array<{ name: string; promise: Promise<ScoredCandidate[]> }> = [];
 
@@ -1053,8 +1077,8 @@ export async function runDirectMultiSearch(
       promise: searchVkVideoDirect(videoQuery, catalogQuery, {
         limit: 28,
         rawQuery: analyzed.rawQuery,
-        includeEpisodeVariant: Boolean(analyzed.seasonNumber),
-        includeAllEpisodesVariant: analyzed.wantsAllEpisodes,
+        includeEpisodeVariant: canHaveEpisodes || Boolean(analyzed.seasonNumber),
+        includeAllEpisodesVariant: canHaveEpisodes || analyzed.wantsAllEpisodes,
         includeLongHdVariant: wantsLongMovies,
         includeMovieVariant: wantsLongMovies && !analyzed.seasonNumber,
       }),
@@ -1062,13 +1086,11 @@ export async function runDirectMultiSearch(
   } else if (scope === 'rutube') {
     tasks.push({
       name: 'Rutube',
-      promise: searchRutubeDirect(
-        videoQuery,
-        catalogQuery,
-        30,
-        analyzed.rawQuery,
-        wantsLongMovies && !analyzed.seasonNumber,
-      ),
+      promise: searchRutubeDirect(videoQuery, catalogQuery, 30, analyzed.rawQuery, {
+        includeMovieVariant: wantsLongMovies && !analyzed.seasonNumber,
+        includeAllEpisodesVariant: canHaveEpisodes || analyzed.wantsAllEpisodes,
+        includeEpisodeVariant: canHaveEpisodes || Boolean(analyzed.seasonNumber),
+      }),
     });
   } else if (scope === 'movies') {
     tasks.push(
@@ -1079,11 +1101,17 @@ export async function runDirectMultiSearch(
           rawQuery: analyzed.rawQuery,
           includeMovieVariant: true,
           includeLongHdVariant: true,
+          includeAllEpisodesVariant: canHaveEpisodes,
+          includeEpisodeVariant: canHaveEpisodes,
         }),
       },
       {
         name: 'Rutube',
-        promise: searchRutubeDirect(videoQuery, catalogQuery, 26, analyzed.rawQuery, true),
+        promise: searchRutubeDirect(videoQuery, catalogQuery, 26, analyzed.rawQuery, {
+          includeMovieVariant: true,
+          includeAllEpisodesVariant: canHaveEpisodes,
+          includeEpisodeVariant: canHaveEpisodes,
+        }),
       },
       { name: 'Dailymotion', promise: searchDailymotionDirect(videoQuery, 14, dmMinMinutes) },
       { name: 'PeerTube', promise: searchPeerTubeDirect(catalogQuery, 10, ptMinSeconds) },
@@ -1105,47 +1133,56 @@ export async function runDirectMultiSearch(
           limit: 18,
           rawQuery: analyzed.rawQuery,
           includeEpisodeVariant: true,
-          includeAllEpisodesVariant: analyzed.wantsAllEpisodes,
+          includeAllEpisodesVariant: true,
           includeLongHdVariant: analyzed.wantsAllEpisodes,
         }),
       },
-      { name: 'Rutube', promise: searchRutubeDirect(videoQuery, catalogQuery, 16, analyzed.rawQuery) },
+      {
+        name: 'Rutube',
+        promise: searchRutubeDirect(videoQuery, catalogQuery, 16, analyzed.rawQuery, {
+          includeAllEpisodesVariant: true,
+          includeEpisodeVariant: true,
+        }),
+      },
       { name: 'AnimeGO', promise: searchAnimeGoDirect(catalogQuery, 6) },
     );
   } else {
-    // 'priority' or 'all': simultaneous 11-source search across movies, cartoons, and anime!
+    // 'priority' or 'all': simultaneous multi-source search across movies, cartoons, series, and anime!
     tasks.push(
       {
         name: 'VK Видео',
         promise: searchVkVideoDirect(videoQuery, catalogQuery, {
           limit: 24,
           rawQuery: analyzed.rawQuery,
-          includeEpisodeVariant: Boolean(analyzed.seasonNumber),
-          includeAllEpisodesVariant: analyzed.wantsAllEpisodes,
+          includeEpisodeVariant: canHaveEpisodes || Boolean(analyzed.seasonNumber),
+          includeAllEpisodesVariant: canHaveEpisodes || analyzed.wantsAllEpisodes,
           includeLongHdVariant: wantsLongMovies,
           includeMovieVariant: wantsLongMovies && !analyzed.seasonNumber,
         }),
       },
       {
         name: 'Rutube',
-        promise: searchRutubeDirect(
-          videoQuery,
-          catalogQuery,
-          26,
-          analyzed.rawQuery,
-          wantsLongMovies && !analyzed.seasonNumber,
-        ),
+        promise: searchRutubeDirect(videoQuery, catalogQuery, 26, analyzed.rawQuery, {
+          includeMovieVariant: wantsLongMovies && !analyzed.seasonNumber,
+          includeAllEpisodesVariant: canHaveEpisodes || analyzed.wantsAllEpisodes,
+          includeEpisodeVariant: canHaveEpisodes || Boolean(analyzed.seasonNumber),
+        }),
       },
-      { name: 'AnimeVost', promise: searchAnimeVostDirect(catalogQuery, 10) },
-      { name: 'AniLibria', promise: searchAnilibriaDirect(catalogQuery, 10) },
-      { name: 'Anime365', promise: searchAnime365Direct(catalogQuery, 10) },
-      { name: 'YummyAnime', promise: searchYummyAnimeDirect(catalogQuery, 8) },
-      { name: 'Shikimori', promise: searchShikimoriDirect(catalogQuery, 6) },
       { name: 'Dailymotion', promise: searchDailymotionDirect(videoQuery, 12, dmMinMinutes) },
       { name: 'PeerTube', promise: searchPeerTubeDirect(catalogQuery, 10, ptMinSeconds) },
       { name: 'Archive.org', promise: searchArchiveOrgDirect(catalogQuery, 8) },
-      { name: 'AnimeGO', promise: searchAnimeGoDirect(catalogQuery, 5) },
     );
+
+    if (!isNonAnimeInferred) {
+      tasks.push(
+        { name: 'AnimeVost', promise: searchAnimeVostDirect(catalogQuery, 10) },
+        { name: 'AniLibria', promise: searchAnilibriaDirect(catalogQuery, 10) },
+        { name: 'Anime365', promise: searchAnime365Direct(catalogQuery, 10) },
+        { name: 'YummyAnime', promise: searchYummyAnimeDirect(catalogQuery, 8) },
+        { name: 'Shikimori', promise: searchShikimoriDirect(catalogQuery, 6) },
+        { name: 'AnimeGO', promise: searchAnimeGoDirect(catalogQuery, 5) },
+      );
+    }
   }
 
   const settled = await Promise.allSettled(tasks.map((t) => t.promise));
@@ -1193,14 +1230,15 @@ export async function collectRawCandidatesForDeepSearch(params: {
   const videoQuery = analyzed.videoQuery || query.trim();
   const catalogQuery = analyzed.catalogQuery || query.trim();
 
-  const isMovieLike = mediaType === 'movie' || mediaType === 'cartoon';
+  const isMovie = mediaType === 'movie';
   const isAnime = mediaType === 'anime';
   const isCartoon = mediaType === 'cartoon';
   const isSeries = mediaType === 'series';
+  const isEpisodic = isSeries || isAnime || isCartoon;
   const isRegularVideo = mediaType === 'video' || mediaType === 'music';
 
-  const dmMinMinutes = isMovieLike ? 20 : isRegularVideo ? 0 : 5;
-  const ptMinSeconds = isMovieLike ? 1200 : isRegularVideo ? 0 : 180;
+  const dmMinMinutes = isMovie ? 20 : isRegularVideo ? 0 : 5;
+  const ptMinSeconds = isMovie ? 1200 : isRegularVideo ? 0 : 180;
 
   const tasks: Array<{ name: string; promise: Promise<ScoredCandidate[]> }> = [];
 
@@ -1211,22 +1249,20 @@ export async function collectRawCandidatesForDeepSearch(params: {
         limit: 28,
         offset: vkOffset,
         rawQuery: query,
-        includeEpisodeVariant: isAnime || isSeries || Boolean(analyzed.seasonNumber),
-        includeAllEpisodesVariant: isAnime || isSeries || analyzed.wantsAllEpisodes,
-        includeLongHdVariant: isMovieLike || isSeries,
-        includeMovieVariant: isMovieLike && !analyzed.seasonNumber,
+        includeEpisodeVariant: isEpisodic || Boolean(analyzed.seasonNumber),
+        includeAllEpisodesVariant: isEpisodic || analyzed.wantsAllEpisodes,
+        includeLongHdVariant: isMovie || isEpisodic,
+        includeMovieVariant: isMovie && !analyzed.seasonNumber,
       }),
     });
   } else if (scope === 'rutube') {
     tasks.push({
       name: 'Rutube',
-      promise: searchRutubeDirect(
-        videoQuery,
-        catalogQuery,
-        28,
-        query,
-        isMovieLike && !analyzed.seasonNumber,
-      ),
+      promise: searchRutubeDirect(videoQuery, catalogQuery, 28, query, {
+        includeMovieVariant: isMovie && !analyzed.seasonNumber,
+        includeAllEpisodesVariant: isEpisodic || analyzed.wantsAllEpisodes,
+        includeEpisodeVariant: isEpisodic || Boolean(analyzed.seasonNumber),
+      }),
     });
   } else if (scope === 'anime' || (scope === 'priority' && isAnime)) {
     tasks.push(
@@ -1245,7 +1281,13 @@ export async function collectRawCandidatesForDeepSearch(params: {
           includeAllEpisodesVariant: true,
         }),
       },
-      { name: 'Rutube', promise: searchRutubeDirect(videoQuery, catalogQuery, 16, query, false) },
+      {
+        name: 'Rutube',
+        promise: searchRutubeDirect(videoQuery, catalogQuery, 18, query, {
+          includeAllEpisodesVariant: true,
+          includeEpisodeVariant: true,
+        }),
+      },
     );
   } else if (isRegularVideo && scope !== 'movies') {
     // User explicitly wants regular videos, reviews, vlogs, tutorials, streams, or music clips
@@ -1268,7 +1310,7 @@ export async function collectRawCandidatesForDeepSearch(params: {
       { name: 'Archive.org', promise: searchArchiveOrgDirect(catalogQuery, 6) },
     );
   } else {
-    // Movies, cartoons, TV series, or 'all' scope — focus on real video/series platforms, NOT irrelevant anime sites
+    // Movies, cartoons (incl. animated series like Phineas & Ferb!), TV series, or 'all' scope
     tasks.push(
       {
         name: 'VK Видео',
@@ -1276,21 +1318,19 @@ export async function collectRawCandidatesForDeepSearch(params: {
           limit: 28,
           offset: vkOffset,
           rawQuery: query,
-          includeEpisodeVariant: isSeries || Boolean(analyzed.seasonNumber),
-          includeAllEpisodesVariant: isSeries || analyzed.wantsAllEpisodes,
-          includeLongHdVariant: isMovieLike || isSeries,
-          includeMovieVariant: isMovieLike && !analyzed.seasonNumber,
+          includeEpisodeVariant: isEpisodic || Boolean(analyzed.seasonNumber),
+          includeAllEpisodesVariant: isEpisodic || analyzed.wantsAllEpisodes,
+          includeLongHdVariant: isMovie || isEpisodic,
+          includeMovieVariant: isMovie && !analyzed.seasonNumber,
         }),
       },
       {
         name: 'Rutube',
-        promise: searchRutubeDirect(
-          videoQuery,
-          catalogQuery,
-          24,
-          query,
-          isMovieLike && !analyzed.seasonNumber,
-        ),
+        promise: searchRutubeDirect(videoQuery, catalogQuery, 26, query, {
+          includeMovieVariant: isMovie && !analyzed.seasonNumber,
+          includeAllEpisodesVariant: isEpisodic || analyzed.wantsAllEpisodes,
+          includeEpisodeVariant: isEpisodic || Boolean(analyzed.seasonNumber),
+        }),
       },
       { name: 'Dailymotion', promise: searchDailymotionDirect(videoQuery, 10, dmMinMinutes) },
       { name: 'PeerTube', promise: searchPeerTubeDirect(catalogQuery, 8, ptMinSeconds) },

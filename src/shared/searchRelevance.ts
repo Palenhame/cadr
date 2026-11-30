@@ -181,6 +181,83 @@ const GAMING_JUNK_RE =
 const CLICKBAIT_JUNK_RE =
   /(?:badcomedian|тогда\s+и?\s*сейчас|как\s+изменились|реакци[ияюей]|челлендж|challenge|(?<![\p{L}\p{N}])влог\p{L}*|vlog|киногрех\p{L}*|все\s+проколы|смешн(?:ой|ая|ые)\s+(?:перевод|озвучк|момент)|переозвучк\p{L}*|пароди[яию]|прикол[ыа]?|нарезк[аиу]|лучшие\s+момент|вырезанн(?:ые|ая)\s+сцен|как\s+снимали|за\s+кадром|архивн(?:ые|ая)\s+видеозапис|факты\s+о|пасхалк\p{L}*|теори[ияй]\s+о|объяснени[ея]\s+концовк|разбор\s+сюжет|краткий\s+пересказ|(?<![\p{L}\p{N}])(?:asmr|асмр|бобы|конфеты|распаковк\p{L}*|unboxing|интервью|подкаст|репортаж|новости|dw\s*\(на\s+русском\)|аудиокниг\p{L}*|audiobook)(?![\p{L}\p{N}]))/iu;
 
+const FREEFORM_CATEGORY_RE =
+  /(?<![\p{L}\p{N}])(?:сериал[а-я]*|фильм[а-я]*|кино|мультфильм[а-я]*|мультик[а-я]*|мультсериал[а-я]*|аниме|дорам[а-я]*|шоу|передач[а-я]*|movie|series|anime|cartoon)(?![\p{L}\p{N}])/iu;
+
+const FREEFORM_PREPOSITION_RE =
+  /(?<![\p{L}\p{N}])(?:про|где|котор(?:ый|ая|ое|ые|ого|ой|ом|ым|ых)|как\s+называется|подскажи|напомни|вспомни|типа|похож(?:ий|ая|ее|ие)|с\s+участием|в\s+главной\s+роли|главн(?:ый|ая)\s+геро[йя]|о\s+том\s+как|про\s+то\s+как|about|where|featuring|starring)(?![\p{L}\p{N}])/iu;
+
+const FREEFORM_DESCRIPTOR_RE =
+  /(?<![\p{L}\p{N}])(?:современн\p{L}*|стар(?:ый|ая|ое|ые|ого)|нов(?:ый|ая|ое|ые|ого)|британск\p{L}*|английск\p{L}*|американск\p{L}*|корейск\p{L}*|японск\p{L}*|русск\p{L}*|советск\p{L}*|турецк\p{L}*|французск\p{L}*|немецк\p{L}*|испанск\p{L}*|китайск\p{L}*|детективн\p{L}*|комедийн\p{L}*|фантастическ\p{L}*|историческ\p{L}*|романтическ\p{L}*|страшн\p{L}*|смешн\p{L}*|грустн\p{L}*|популярн\p{L}*|известн\p{L}*|легендарн\p{L}*|культов\p{L}*|лучш\p{L}*|modern|british|korean|japanese|detective)(?![\p{L}\p{N}])/iu;
+
+const ALL_EPISODES_TITLE_RE =
+  /(?<![\p{L}\p{N}])(?:вс[её][кх]?\s+сери\p{L}*|сери[ияй]\s+подряд|вс[её]\s+сезон\p{L}*|полн(?:ый|ые)\s+сезон\p{L}*|вс[её]\s+част[ией]|вс[её]\s+выпуск\p{L}*|марафон|all\s+episodes|full\s+season|1\s*[-–—]\s*(?:1\d|[2-9]\d+)\s*сери\p{L}*)(?![\p{L}\p{N}])/iu;
+
+const SINGLE_EPISODE_TITLE_RE =
+  /(?:(?<![\p{L}\p{N}])(?:\d{1,3}\s*(?:-?[яй]\s*)?сери(?:я|ю|и)|сери(?:я|и)\s*\d{1,3}|эпизод\s*\d{1,3}|\d{1,3}\s*эпизод|выпуск\s*\d{1,3}|\d{1,3}\s*выпуск)(?![\p{L}\p{N}])|\bs\d{1,2}e\d{1,3}\b|\bep(?:isode)?\.?\s*\d{1,3}\b)/iu;
+
+const MULTI_EPISODE_RANGE_RE =
+  /(?:(?<![\p{L}\p{N}])\d{1,3}\s*[-–—]\s*\d{1,3}\s*(?:сери|выпуск|эпизод)|(?<![\p{L}\p{N}])(?:сери\p{L}*|выпуск\p{L}*|эпизод\p{L}*)\s*\d{1,3}\s*[-–—]\s*\d{1,3}(?![\p{L}\p{N}]))/iu;
+
+/**
+ * Detects natural-language / free-form descriptive queries where the user describes
+ * what they are looking for instead of typing an exact official title
+ * (e.g. "сериал с шерлоком холмсом современный", "аниме про девушку которая разбирается в ядах").
+ */
+export function isFreeFormDescriptiveQuery(rawQuery: string): boolean {
+  const norm = normalizeText(rawQuery);
+  if (!norm) return false;
+  const tokens = tokenizeText(norm);
+  if (tokens.length < 3) return false;
+
+  const hasCategory = FREEFORM_CATEGORY_RE.test(norm);
+  const hasPreposition = FREEFORM_PREPOSITION_RE.test(norm);
+  const hasDescriptor = FREEFORM_DESCRIPTOR_RE.test(norm);
+
+  if (hasPreposition && (hasCategory || tokens.length >= 4)) return true;
+  if (hasCategory && hasDescriptor) return true;
+  if (hasCategory && /(?<![\p{L}\p{N}])(?:с|со|о|об|про)(?![\p{L}\p{N}])/iu.test(norm) && tokens.length >= 4) {
+    return true;
+  }
+  if (hasCategory && tokens.length >= 5) return true;
+  return false;
+}
+
+/**
+ * Identifies playlists, anime catalogs with multiple episodes, and full-season
+ * "все серии" / marathon compilations that should rank above individual episodes.
+ */
+export function isAllEpisodesCollection(item: VideoSearchResult): boolean {
+  if (item.hasEpisodes && (item.episodesCount === undefined || item.episodesCount >= 2)) {
+    return true;
+  }
+  const titleNorm = normalizeText(item.title || '');
+  if (ALL_EPISODES_TITLE_RE.test(titleNorm)) {
+    return true;
+  }
+  const dur = item.durationSeconds ?? 0;
+  if (
+    dur >= 5400 &&
+    /(?<![\p{L}\p{N}])(?:сезон|сери[ияй]|сборник|подряд)(?![\p{L}\p{N}])/iu.test(titleNorm) &&
+    !SINGLE_EPISODE_TITLE_RE.test(titleNorm)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Identifies an individual episode card (e.g. "1 сезон 1 серия", "Серия 5", "S01E02")
+ * rather than a multi-episode playlist or full-season compilation.
+ */
+export function isIndividualEpisode(item: VideoSearchResult): boolean {
+  if (isAllEpisodesCollection(item)) return false;
+  const titleNorm = normalizeText(item.title || '');
+  if (MULTI_EPISODE_RANGE_RE.test(titleNorm)) return false;
+  if (SINGLE_EPISODE_TITLE_RE.test(titleNorm)) return true;
+  return false;
+}
+
 export function normalizeText(text: string): string {
   return text
     .toLowerCase()
@@ -730,9 +807,22 @@ export function scoreSearchResult(
     score += 18;
   }
 
+  const isAllEps = isAllEpisodesCollection(result);
+  const isSingleEp = isIndividualEpisode(result);
+
+  // When user didn't request one specific episode, always prefer "все серии" / playlists above single episodes,
+  // while still rewarding clean individual episodes so users can choose a single episode too.
+  if (analyzed.episodeNumber === undefined) {
+    if (isAllEps) {
+      score += 22;
+    } else if (isSingleEp) {
+      score += 8;
+    }
+  }
+
   // When user explicitly asks for "все серии" / "все серии подряд", strongly boost full-season compilations!
   if (analyzed.wantsAllEpisodes) {
-    if (/(?<![\p{L}\p{N}])(?:все\s+серии|серии\s+подряд|все\s+части)(?![\p{L}\p{N}])/iu.test(titleNormalized)) {
+    if (ALL_EPISODES_TITLE_RE.test(titleNormalized)) {
       score += 28;
     }
     if (typeof result.durationSeconds === 'number' && result.durationSeconds >= 5400) {
@@ -757,14 +847,17 @@ export function scoreSearchResult(
     score += 14;
   }
 
-  // Reward real full movies, cartoons, and episodes; strongly demote short clips
+  // Reward real full movies, cartoons, and episodes; strongly demote short non-episode clips
   if (
     !analyzed.wantsMetaVideo &&
     typeof result.durationSeconds === 'number' &&
     result.durationSeconds > 0
   ) {
-    if (result.durationSeconds < 480) {
+    if (result.durationSeconds < 300) {
       score -= 28;
+    } else if (result.durationSeconds < 480) {
+      // 5–8 min cartoon episodes with explicit episode numbers are valid; random clips stay demoted
+      score += isSingleEp ? 6 : -28;
     } else if (result.durationSeconds >= 4500) {
       // Full-length feature movie / cartoon / marathon (75+ min)
       score += 24;
@@ -774,6 +867,9 @@ export function scoreSearchResult(
     } else if (result.durationSeconds >= 900 && result.durationSeconds < 2700) {
       // Standard 15–45 min episode runtime
       score += 10;
+    } else if (isSingleEp) {
+      // Standard 8–15 min cartoon episode runtime (e.g. Phineas and Ferb ~11 min)
+      score += 8;
     }
   }
 
@@ -866,18 +962,16 @@ export function rankAndBalanceDirectResults(
   const activeSourceSet = new Set<string>();
   const sourceOrder = groups.map((g) => g.sourceName);
 
-  for (const tier of tiers) {
-    if (tier.length === 0 || finalResults.length >= maxItems) continue;
+  const interleaveBucket = (bucket: RankedItem[]) => {
+    if (bucket.length === 0 || finalResults.length >= maxItems) return;
 
-    // Build per-source queues sorted by score descending inside this tier
     const bySource = new Map<string, RankedItem[]>();
-    for (const item of tier) {
+    for (const item of bucket) {
       const list = bySource.get(item.sourceName) ?? [];
       list.push(item);
       bySource.set(item.sourceName, list);
     }
 
-    // Order source queues by their highest-scoring item in this tier
     const orderedSources = Array.from(bySource.entries())
       .sort((a, b) => b[1][0].score - a[1][0].score)
       .map(([, list]) => list);
@@ -892,6 +986,70 @@ export function rankAndBalanceDirectResults(
         activeSourceSet.add(next.sourceName);
         added = true;
         if (finalResults.length >= maxItems) break;
+      }
+    }
+  };
+
+  // When user did not request one specific episode AND both "все серии" collections and individual
+  // episodes exist in surviving results, reserve clean top slots for "все серии" / playlists FIRST,
+  // followed immediately by individual episodes (so 25+ duplicate compilations never crowd out episodes!).
+  const survivingAllEps = surviving.filter((item) => isAllEpisodesCollection(item.result));
+  const survivingSingleEps = surviving.filter(
+    (item) => !isAllEpisodesCollection(item.result) && isIndividualEpisode(item.result),
+  );
+  const hasBothAllAndSingleEps =
+    analyzed.episodeNumber === undefined &&
+    survivingAllEps.length > 0 &&
+    survivingSingleEps.length > 0;
+
+  if (hasBothAllAndSingleEps) {
+    // 1. Place top "все серии" / multi-episode playlists FIRST (6-8 slots = top 2-3 rows)
+    const maxTopAllEps = Math.min(
+      survivingAllEps.length,
+      Math.max(6, Math.min(8, Math.floor(maxItems * 0.2))),
+    );
+    const topAllEps = survivingAllEps.slice(0, maxTopAllEps);
+    const overflowAllEps = survivingAllEps.slice(maxTopAllEps);
+
+    // 2. Place individual episodes IMMEDIATELY below "все серии" so they are visible without scrolling past 20+ duplicates
+    const maxTopSingleEps = Math.min(
+      survivingSingleEps.length,
+      Math.max(10, Math.floor(maxItems * 0.4)),
+    );
+    const topSingleEps = survivingSingleEps.slice(0, maxTopSingleEps);
+    const overflowSingleEps = survivingSingleEps.slice(maxTopSingleEps);
+
+    // 3. Remaining high-tier movies/catalogs & overflow compilations/episodes
+    const tier1Others = tiers[0].filter(
+      (item) => !isAllEpisodesCollection(item.result) && !isIndividualEpisode(item.result),
+    );
+    const remainingOthers = [...tiers[1], ...tiers[2]].filter(
+      (item) => !isAllEpisodesCollection(item.result) && !isIndividualEpisode(item.result),
+    );
+
+    interleaveBucket(topAllEps);
+    interleaveBucket(topSingleEps);
+    interleaveBucket(tier1Others);
+    interleaveBucket(overflowAllEps);
+    interleaveBucket(remainingOthers);
+    interleaveBucket(overflowSingleEps);
+  } else {
+    for (const tier of tiers) {
+      if (tier.length === 0 || finalResults.length >= maxItems) continue;
+
+      if (analyzed.episodeNumber === undefined) {
+        const allEpsBucket = tier.filter((item) => isAllEpisodesCollection(item.result));
+        const individualEpsBucket = tier.filter(
+          (item) => !isAllEpisodesCollection(item.result) && isIndividualEpisode(item.result),
+        );
+        const otherBucket = tier.filter(
+          (item) => !isAllEpisodesCollection(item.result) && !isIndividualEpisode(item.result),
+        );
+        interleaveBucket(allEpsBucket);
+        interleaveBucket(otherBucket);
+        interleaveBucket(individualEpsBucket);
+      } else {
+        interleaveBucket(tier);
       }
     }
   }

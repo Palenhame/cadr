@@ -53,14 +53,27 @@ export function VideoPreviewModal({
   const [preview, setPreview] = useState<PreviewInfo | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [useEmbedFallback, setUseEmbedFallback] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const [durationSec, setDurationSec] = useState<number>(0);
 
-  // Resolve clean stream URL on open
+  const formatUiError = (err: unknown): string => {
+    if (err instanceof Error) {
+      const msg = err.message?.trim();
+      if (msg && msg !== '[object Object]') return msg;
+    }
+    if (typeof err === 'string' && err.trim() && err.trim() !== '[object Object]') {
+      return err.trim();
+    }
+    return 'Не удалось запустить предпросмотр для этого видео';
+  };
+
+  // Resolve clean stream URL (or embedded player fallback) on open
   useEffect(() => {
     if (!video) {
       setPreview(null);
       setError(null);
+      setUseEmbedFallback(false);
       setIsLoading(false);
       return;
     }
@@ -68,6 +81,7 @@ export function VideoPreviewModal({
     const controller = new AbortController();
     setIsLoading(true);
     setError(null);
+    setUseEmbedFallback(false);
     setPreview(null);
     setDurationSec(video.durationSeconds || 0);
 
@@ -75,6 +89,9 @@ export function VideoPreviewModal({
       .then((info) => {
         if (!controller.signal.aborted) {
           setPreview(info);
+          if (info.kind === 'embed') {
+            setUseEmbedFallback(true);
+          }
           if (info.durationSeconds) {
             setDurationSec(info.durationSeconds);
           }
@@ -82,11 +99,7 @@ export function VideoPreviewModal({
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
-          setError(
-            err instanceof Error
-              ? err.message
-              : 'Не удалось запустить предпросмотр для этого видео',
-          );
+          setError(formatUiError(err));
         }
       })
       .finally(() => {
@@ -98,15 +111,30 @@ export function VideoPreviewModal({
     return () => controller.abort();
   }, [video, retryNonce]);
 
-  // Attach MP4 or HLS.js stream to <video>
+  const activeEmbedUrl =
+    preview && (preview.kind === 'embed' || useEmbedFallback)
+      ? preview.embedUrl || preview.fallbackEmbedUrl
+      : undefined;
+  const isEmbedMode = Boolean(activeEmbedUrl && isSafeHttpUrl(activeEmbedUrl));
+
+  // Attach MP4 or HLS.js stream to <video> when using direct stream mode
   useEffect(() => {
     const el = videoRef.current;
-    if (!el || !preview) return;
+    if (!el || !preview || preview.kind === 'embed' || useEmbedFallback) return;
 
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
     }
+
+    const triggerFallbackOrError = (message: string) => {
+      if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
+        setUseEmbedFallback(true);
+        setError(null);
+      } else {
+        setError(message);
+      }
+    };
 
     if (preview.kind === 'hls') {
       if (Hls.isSupported()) {
@@ -123,15 +151,15 @@ export function VideoPreviewModal({
         });
         hls.on(Hls.Events.ERROR, (_event, data) => {
           if (data.fatal) {
-            setError('Не удалось воспроизвести HLS-поток в предпросмотре');
             hls.destroy();
+            triggerFallbackOrError('Не удалось воспроизвести HLS-поток в предпросмотре');
           }
         });
       } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
         el.src = preview.mediaUrl;
         void el.play().catch(() => {});
       } else {
-        setError('Ваш браузер не поддерживает воспроизведение HLS');
+        triggerFallbackOrError('Ваш браузер не поддерживает воспроизведение HLS');
       }
     } else {
       el.src = preview.mediaUrl;
@@ -147,7 +175,7 @@ export function VideoPreviewModal({
       el.removeAttribute('src');
       el.load();
     };
-  }, [preview]);
+  }, [preview, useEmbedFallback]);
 
   // Close on Escape
   useEffect(() => {
@@ -205,7 +233,7 @@ export function VideoPreviewModal({
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-zinc-800/90 px-3.5 py-3 sm:gap-4 sm:px-5 sm:py-3.5">
           <div className="min-w-0 space-y-0.5">
             <p className="truncate text-[11px] font-medium text-zinc-400 sm:text-xs">
-              Предпросмотр без рекламы
+              {isEmbedMode ? 'Встроенный плеер площадки' : 'Предпросмотр без рекламы'}
               <span className="mx-1.5" aria-hidden="true">
                 ·
               </span>
@@ -264,6 +292,15 @@ export function VideoPreviewModal({
                 </p>
               </div>
             </div>
+          ) : isEmbedMode && activeEmbedUrl ? (
+            <iframe
+              src={activeEmbedUrl}
+              title={`Предпросмотр: ${video.title}`}
+              allow="autoplay; fullscreen; encrypted-media; picture-in-picture; clipboard-write"
+              allowFullScreen
+              referrerPolicy="no-referrer-when-downgrade"
+              className="h-full w-full border-0 bg-black"
+            />
           ) : error ? (
             <div className="flex h-full flex-col items-center justify-center gap-4 px-6 text-center">
               <div className="flex max-w-md items-start gap-2 text-sm font-medium text-rose-400">
@@ -302,7 +339,12 @@ export function VideoPreviewModal({
               }}
               onError={() => {
                 if (preview) {
-                  setError('Не удалось воспроизвести поток в предпросмотре.');
+                  if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
+                    setUseEmbedFallback(true);
+                    setError(null);
+                  } else {
+                    setError('Не удалось воспроизвести поток в предпросмотре.');
+                  }
                 }
               }}
               className="h-full w-full object-contain"
@@ -312,34 +354,50 @@ export function VideoPreviewModal({
 
         {/* Footer: Quick seek verification shortcuts + Download CTA */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2.5 border-t border-zinc-800/90 bg-zinc-950 px-3.5 py-3 sm:gap-3 sm:px-5 sm:py-3.5">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-0.5 hidden text-xs text-zinc-400 sm:inline">Перемотка:</span>
-            <button
-              type="button"
-              onClick={() => jumpBy(-15)}
-              disabled={!preview}
-              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:opacity-40"
-            >
-              −15с
-            </button>
-            <button
-              type="button"
-              onClick={() => jumpBy(30)}
-              disabled={!preview}
-              className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:opacity-40"
-            >
-              +30с
-            </button>
-            <button
-              type="button"
-              onClick={() => jumpBy(180)}
-              disabled={!preview}
-              className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:opacity-40"
-            >
-              <FastForward className="h-3 w-3" aria-hidden="true" />
-              <span>+3 мин</span>
-            </button>
-          </div>
+          {isEmbedMode ? (
+            <div className="flex min-w-0 items-center gap-2 text-xs text-zinc-400">
+              <span className="truncate">
+                Воспроизведение через встроенный плеер (обход ограничений сервера)
+              </span>
+              <button
+                type="button"
+                onClick={() => setRetryNonce((n) => n + 1)}
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white"
+              >
+                <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                <span>Прямой поток</span>
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="mr-0.5 hidden text-xs text-zinc-400 sm:inline">Перемотка:</span>
+              <button
+                type="button"
+                onClick={() => jumpBy(-15)}
+                disabled={!preview}
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:opacity-40"
+              >
+                −15с
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpBy(30)}
+                disabled={!preview}
+                className="rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:opacity-40"
+              >
+                +30с
+              </button>
+              <button
+                type="button"
+                onClick={() => jumpBy(180)}
+                disabled={!preview}
+                className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white disabled:opacity-40"
+              >
+                <FastForward className="h-3 w-3" aria-hidden="true" />
+                <span>+3 мин</span>
+              </button>
+            </div>
+          )}
 
           <div className="flex flex-wrap items-center gap-2">
             {video.hasEpisodes && onOpenEpisodes && (

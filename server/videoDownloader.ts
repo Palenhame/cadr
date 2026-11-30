@@ -212,6 +212,47 @@ async function pickHlsVariant(
   }
 }
 
+export function formatRutubeDetailMessage(detail: unknown): string | undefined {
+  if (!detail) return undefined;
+  if (typeof detail === 'string') {
+    const clean = detail.trim();
+    return clean.length > 0 ? clean : undefined;
+  }
+  if (typeof detail === 'object') {
+    const obj = detail as {
+      type?: unknown;
+      name?: unknown;
+      title?: unknown;
+      description?: unknown;
+      message?: unknown;
+      languages?: Array<{ lang?: unknown; title?: unknown; description?: unknown }>;
+    };
+    if (Array.isArray(obj.languages)) {
+      const ru =
+        obj.languages.find((l) => typeof l?.lang === 'string' && /ru/i.test(l.lang)) ??
+        obj.languages[0];
+      const ruTitle = typeof ru?.title === 'string' ? ru.title.trim() : '';
+      const ruDesc = typeof ru?.description === 'string' ? ru.description.trim() : '';
+      const combined = [ruTitle, ruDesc].filter(Boolean).join(' — ');
+      if (combined) return combined;
+    }
+    for (const field of [obj.title, obj.message, obj.description, obj.name]) {
+      if (typeof field === 'string' && field.trim().length > 0) {
+        return field.trim();
+      }
+    }
+    if (typeof obj.type === 'string') {
+      if (/subscription/i.test(obj.type)) {
+        return 'Это видео на Rutube доступно только по подписке';
+      }
+      if (/geo|country|region/i.test(obj.type)) {
+        return 'Видео на Rutube ограничено по региону для сервера';
+      }
+    }
+  }
+  return undefined;
+}
+
 async function extractRutubeStream(
   url: string,
   quality: VideoQuality,
@@ -235,19 +276,22 @@ async function extractRutubeStream(
     thumbnail_url?: string;
     author?: { name?: string };
     video_balancer?: { m3u8?: string };
-    detail?: string;
+    detail?: unknown;
     acl_access?: { allowed?: boolean; err_code?: string };
   };
 
   if (data.acl_access && data.acl_access.allowed === false) {
-    throw new Error('Видео на Rutube ограничено по региону или доступно только по подписке');
+    throw new Error(
+      formatRutubeDetailMessage(data.detail) ||
+        'Видео на Rutube ограничено по региону или доступно только по подписке',
+    );
   }
 
   const m3u8 = data.video_balancer?.m3u8;
   if (!m3u8 || !isSafeHttpUrl(m3u8)) {
     throw new Error(
-      data.detail ||
-        'Rutube не предоставил открытый видеопоток для скачивания (возможно, DRM или возрастное ограничение)',
+      formatRutubeDetailMessage(data.detail) ||
+        'Rutube не предоставил открытый видеопоток для скачивания (возможно, DRM, подписка или региональное ограничение)',
     );
   }
 

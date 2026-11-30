@@ -24,12 +24,16 @@ import {
   setCachedSearch,
 } from './storage.ts';
 import { runDirectMultiSearch } from './directSearch.ts';
+import { isFreeFormDescriptiveQuery } from '../src/shared/searchRelevance.ts';
 import {
   isGigaChatConfigured,
   searchVideosWithGigaChat,
   suggestTitlesWithGigaChat,
 } from './gigachatSearch.ts';
-import { searchOpenWebForMedia } from './webDiscovery.ts';
+import {
+  researchEntityViaSearchEngine,
+  searchOpenWebForMedia,
+} from './webDiscovery.ts';
 
 function isGeminiConfigured(): boolean {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -290,6 +294,7 @@ export async function searchVideosWithAI(
     let results: VideoSearchResult[] = [];
     let sourcesUsed: string[] = [];
     let correctedQuery: string | undefined;
+    let suggestedTitles: string[] | undefined;
 
     if (depth > 1) {
       const webRes = await searchOpenWebForMedia({
@@ -316,15 +321,76 @@ export async function searchVideosWithAI(
       );
       sourcesUsed = webRes.sourcesUsed;
     } else {
-      const directOut = await runDirectMultiSearch(cleanQuery, input.scope);
+      const isFreeForm = isFreeFormDescriptiveQuery(cleanQuery);
+      let effectiveSearchQuery = cleanQuery;
+      let usedWebRecon = false;
+      let inferredMediaType: import('../src/shared/types.ts').MediaContentType | undefined;
+
+      if (isFreeForm) {
+        emit({
+          stage: 'analyzing',
+          step: 1,
+          totalSteps: 2,
+          title: 'Ищем в интернете, о каком фильме или сериале речь…',
+          detail: `Определяем точное название по описанию «${cleanQuery}» через Википедию и поисковик…`,
+        });
+        const recon = await researchEntityViaSearchEngine(cleanQuery).catch(() => ({
+          facts: [],
+          resolvedTitles: undefined,
+          inferredTypeHint: undefined,
+        }));
+        if (recon.inferredTypeHint) {
+          inferredMediaType = recon.inferredTypeHint;
+        }
+        if (recon.resolvedTitles && recon.resolvedTitles.length > 0) {
+          effectiveSearchQuery = recon.resolvedTitles[0];
+          correctedQuery = recon.resolvedTitles[0];
+          suggestedTitles = recon.resolvedTitles.slice(0, 4);
+          usedWebRecon = true;
+        }
+      }
+
+      const directOut = await runDirectMultiSearch(effectiveSearchQuery, input.scope, {
+        inferredMediaType,
+      });
       results = directOut.results;
-      sourcesUsed = directOut.sourcesUsed;
-      correctedQuery = directOut.correctedQuery;
+      sourcesUsed = usedWebRecon
+        ? ['Разведка (поисковик)', ...directOut.sourcesUsed]
+        : directOut.sourcesUsed;
+      if (!correctedQuery) {
+        correctedQuery = directOut.correctedQuery;
+      }
+
+      // If non-freeform direct search returned 0 results, also try free internet recon before giving up
+      if (results.length === 0 && !usedWebRecon) {
+        const recon = await researchEntityViaSearchEngine(cleanQuery).catch(() => ({
+          facts: [],
+          resolvedTitles: undefined,
+          inferredTypeHint: undefined,
+        }));
+        const fallbackTitle = recon.resolvedTitles?.[0];
+        if (
+          fallbackTitle &&
+          fallbackTitle.toLowerCase().trim() !== cleanQuery.toLowerCase().trim()
+        ) {
+          const retryOut = await runDirectMultiSearch(fallbackTitle, input.scope, {
+            inferredMediaType: recon.inferredTypeHint,
+          });
+          if (retryOut.results.length > 0) {
+            results = retryOut.results;
+            sourcesUsed = ['Разведка (поисковик)', ...retryOut.sourcesUsed];
+            correctedQuery = fallbackTitle;
+            suggestedTitles = recon.resolvedTitles?.slice(0, 4);
+          } else if (recon.resolvedTitles && recon.resolvedTitles.length > 0) {
+            suggestedTitles = recon.resolvedTitles.slice(0, 4);
+          }
+        }
+      }
     }
 
-    let suggestedTitles: string[] | undefined = correctedQuery
-      ? [correctedQuery]
-      : undefined;
+    if (!suggestedTitles && correctedQuery) {
+      suggestedTitles = [correctedQuery];
+    }
 
     // If direct search found nothing and GigaChat is configured, ask it for likely real movie/anime spellings
     if (results.length === 0 && depth === 1 && isGigaChatConfigured()) {
@@ -494,16 +560,41 @@ export async function searchVideosWithAI(
     }
   }
 
+  let effectiveGeminiQuery = cleanQuery;
+  let geminiCorrectedQuery: string | undefined;
+  let geminiSuggestedTitles: string[] | undefined;
+
+  if (isFreeFormDescriptiveQuery(cleanQuery)) {
+    emit({
+      stage: 'analyzing',
+      step: 1,
+      totalSteps: 2,
+      title: 'Ищем в интернете, о чём ваш запрос…',
+      detail: `Уточняем официальное название для «${cleanQuery}» через Википедию и поисковик…`,
+    });
+    const recon = await researchEntityViaSearchEngine(cleanQuery).catch(() => ({
+      facts: [],
+      resolvedTitles: undefined,
+    }));
+    if (recon.resolvedTitles && recon.resolvedTitles.length > 0) {
+      effectiveGeminiQuery = recon.resolvedTitles[0];
+      geminiCorrectedQuery = recon.resolvedTitles[0];
+      geminiSuggestedTitles = recon.resolvedTitles.slice(0, 4);
+    }
+  }
+
   emit({
     stage: 'searching',
     step: 1,
     totalSteps: 2,
     title: 'Ищем видео через ИИ-поиск',
-    detail: 'Подбираем ссылки на VK Видео, Rutube, AniLibria и AnimeGO…',
+    detail: geminiCorrectedQuery
+      ? `Уточнили название «${geminiCorrectedQuery}» — подбираем ссылки на VK Видео, Rutube и др.…`
+      : 'Подбираем ссылки на VK Видео, Rutube, AniLibria и AnimeGO…',
   });
 
   const ai = createGeminiClient();
-  const prompt = buildCompactSearchPrompt(cleanQuery, input.scope);
+  const prompt = buildCompactSearchPrompt(effectiveGeminiQuery, input.scope);
 
   // Ultra mode uses gemini-3.1-flash-lite (MINIMAL thinking = 0 reasoning tokens),
   // Balanced mode uses gemini-4-hydrogen (LOW thinking).
@@ -638,10 +729,17 @@ export async function searchVideosWithAI(
 
   const resultPayload: SearchResponse = {
     query: cleanQuery,
+    correctedQuery: geminiCorrectedQuery,
+    suggestedTitles: geminiSuggestedTitles,
     scope: input.scope,
     economyMode: input.economyMode,
     results: finalResults,
-    sourcesUsed: extraSources.length > 0 ? extraSources : undefined,
+    sourcesUsed:
+      geminiCorrectedQuery
+        ? ['Разведка (поисковик)', ...extraSources]
+        : extraSources.length > 0
+          ? extraSources
+          : undefined,
     searchDepth: depth,
     usage: {
       promptTokens,

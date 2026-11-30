@@ -103,8 +103,11 @@ export interface EpisodesResponse {
 
 export interface PreviewInfo {
   token: string;
-  kind: 'mp4' | 'hls';
+  kind: 'mp4' | 'hls' | 'embed';
   mediaUrl: string;
+  embedUrl?: string;
+  fallbackEmbedUrl?: string;
+  fallbackReason?: string;
   title: string;
   channel: string;
   platform: VideoPlatform;

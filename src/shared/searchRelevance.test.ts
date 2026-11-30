@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import {
   analyzeSearchQuery,
   detectTitleSeason,
+  isAllEpisodesCollection,
+  isFreeFormDescriptiveQuery,
+  isIndividualEpisode,
   rankAndBalanceDirectResults,
   scoreSearchResult,
   stemToken,
@@ -320,4 +323,115 @@ test('strictly rejects gaming letsplays, reactions, short clips, and Archive.org
   assert.equal(scoreSearchResult(archiveGame, q).passes, false);
   assert.equal(scoreSearchResult(archiveJunk, q).passes, false);
   assert.equal(scoreSearchResult(badComedian, q).passes, false);
+});
+
+test('isFreeFormDescriptiveQuery detects natural-language descriptions without triggering on direct titles', () => {
+  assert.equal(isFreeFormDescriptiveQuery('сериал с шерлоком холмсом современный'), true);
+  assert.equal(isFreeFormDescriptiveQuery('аниме про девушку которая разбирается в ядах'), true);
+  assert.equal(isFreeFormDescriptiveQuery('мультфильм про двух братьев летом'), true);
+  assert.equal(isFreeFormDescriptiveQuery('как называется фильм где человек застрял на марсе'), true);
+
+  assert.equal(isFreeFormDescriptiveQuery('Шерлок'), false);
+  assert.equal(isFreeFormDescriptiveQuery('Финес и Ферб'), false);
+  assert.equal(isFreeFormDescriptiveQuery('Монолог фармацевта 1 сезон'), false);
+  assert.equal(isFreeFormDescriptiveQuery('Доктор Хаус 2 сезон 5 серия'), false);
+});
+
+test('all-episodes collections rank above individual cartoon/series episodes while keeping both', () => {
+  const q = analyzeSearchQuery('Финес и Ферб');
+
+  const allEps = makeVideo({
+    id: 'all_1',
+    title: 'Финес и Ферб. 1 сезон. Все серии',
+    url: 'https://vkvideo.ru/video-10_1',
+    platform: 'vk',
+    duration: '9:22:54',
+    durationSeconds: 33774,
+  });
+  const typoAllEps = makeVideo({
+    id: 'all_2',
+    title: 'Финес и Ферб ВСЕК СЕРИИ',
+    url: 'https://vkvideo.ru/video-10_2',
+    platform: 'vk',
+    duration: '54:46:49',
+    durationSeconds: 197209,
+  });
+  const ep1 = makeVideo({
+    id: 'ep_1',
+    title: 'Финес и Ферб 1 сезон 1 серия',
+    url: 'https://rutube.ru/video/aaaa1111bbbb2222cccc3333dddd4444/',
+    platform: 'rutube',
+    duration: '11:15',
+    durationSeconds: 675,
+  });
+  const ep2Short = makeVideo({
+    id: 'ep_2',
+    title: 'Финес и Ферб 2 серия',
+    url: 'https://vkvideo.ru/video-10_3',
+    platform: 'vk',
+    duration: '07:10',
+    durationSeconds: 430,
+  });
+
+  assert.equal(isAllEpisodesCollection(allEps), true);
+  assert.equal(isAllEpisodesCollection(typoAllEps), true);
+  assert.equal(isIndividualEpisode(ep1), true);
+  assert.equal(isIndividualEpisode(ep2Short), true);
+  assert.equal(isIndividualEpisode(allEps), false);
+
+  const out = rankAndBalanceDirectResults(
+    [
+      { sourceName: 'Rutube', items: [{ result: ep1 }] },
+      { sourceName: 'VK Видео', items: [{ result: ep2Short }, { result: allEps }, { result: typoAllEps }] },
+    ],
+    q,
+  );
+
+  // Both "все серии" AND individual episodes must survive!
+  assert.equal(out.results.length, 4);
+  const all1Idx = out.results.findIndex((r) => r.id === 'all_1');
+  const all2Idx = out.results.findIndex((r) => r.id === 'all_2');
+  const ep1Idx = out.results.findIndex((r) => r.id === 'ep_1');
+  const ep2Idx = out.results.findIndex((r) => r.id === 'ep_2');
+
+  assert.ok(all1Idx >= 0 && all2Idx >= 0 && ep1Idx >= 0 && ep2Idx >= 0);
+  // Every "все серии" item must appear ABOVE every individual episode!
+  assert.ok(Math.max(all1Idx, all2Idx) < Math.min(ep1Idx, ep2Idx));
+});
+
+test('many all-episodes compilations do not crowd out individual episodes in direct search results', () => {
+  const q = analyzeSearchQuery('Финес и Ферб');
+  const manyAllEps = Array.from({ length: 24 }, (_, idx) => ({
+    result: makeVideo({
+      id: `all_${idx}`,
+      title: `Финес и Ферб ${idx + 1} сезон все серии`,
+      url: `https://vkvideo.ru/video-100_${idx}`,
+      platform: 'vk',
+      duration: '9:00:00',
+      durationSeconds: 32400,
+    }),
+  }));
+  const episodes = Array.from({ length: 5 }, (_, idx) => ({
+    result: makeVideo({
+      id: `ep_${idx + 1}`,
+      title: `Финес и Ферб 1 сезон ${idx + 1} серия`,
+      url: `https://vkvideo.ru/video-200_${idx}`,
+      platform: 'vk',
+      duration: '11:20',
+      durationSeconds: 680,
+    }),
+  }));
+
+  const out = rankAndBalanceDirectResults(
+    [{ sourceName: 'VK Видео', items: [...manyAllEps, ...episodes] }],
+    q,
+    20,
+  );
+
+  // Top block MUST start with "все серии"
+  assert.equal(isAllEpisodesCollection(out.results[0]), true);
+  // Individual episodes MUST appear inside the 20 results right after top "все серии" block!
+  const firstEpIdx = out.results.findIndex((r) => isIndividualEpisode(r));
+  assert.ok(firstEpIdx >= 4 && firstEpIdx <= 12, `Expected first episode around slot 5-12, got ${firstEpIdx}`);
+  assert.ok(out.results.filter((r) => isIndividualEpisode(r)).length >= 5);
 });

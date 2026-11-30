@@ -1,6 +1,8 @@
 import crypto from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import https from 'node:https';
+import path from 'node:path';
+import tls from 'node:tls';
 import type {
   DeepSearchAnalysis,
   MediaContentType,
@@ -15,6 +17,11 @@ import {
   isAnimePlatform,
   platformLabel,
 } from '../src/shared/videoUtils.ts';
+import {
+  isAllEpisodesCollection,
+  isFreeFormDescriptiveQuery,
+  isIndividualEpisode,
+} from '../src/shared/searchRelevance.ts';
 import {
   collectRawCandidatesForDeepSearch,
   type RawDeepSearchBatch,
@@ -35,14 +42,24 @@ const GIGACHAT_API_PORT = 443;
 const GIGACHAT_CHAT_PATH = '/v1/chat/completions';
 const GIGACHAT_MODEL = 'GigaChat-2';
 
+const DEFAULT_GIGACHAT_CA_FILE = path.resolve('certs/russian_trusted_ca_bundle.pem');
+
+export function resolveGigaChatCaBundle(
+  envCaFile: string | undefined = process.env.GIGACHAT_CA_FILE,
+): string[] | undefined {
+  const explicitPath = envCaFile?.trim();
+  const targetPath = explicitPath || (existsSync(DEFAULT_GIGACHAT_CA_FILE) ? DEFAULT_GIGACHAT_CA_FILE : '');
+  if (!targetPath) return undefined;
+  return [...tls.rootCertificates, readFileSync(targetPath, 'utf8')];
+}
+
 let sberHttpsAgent: https.Agent | undefined;
 
 function getSberHttpsAgent(): https.Agent {
   if (!sberHttpsAgent) {
-    const caFile = process.env.GIGACHAT_CA_FILE;
     sberHttpsAgent = new https.Agent({
       keepAlive: true,
-      ca: caFile ? readFileSync(caFile) : undefined,
+      ca: resolveGigaChatCaBundle(process.env.GIGACHAT_CA_FILE),
     });
   }
   return sberHttpsAgent;
@@ -292,6 +309,25 @@ function normalizeTitleKey(value: string): string {
     .trim();
 }
 
+/**
+ * Strips descriptive parenthetical qualifiers that models sometimes append to titles
+ * (e.g. "Шерлок (современный)" -> "Шерлок", "Шерлок (телесериал, BBC, 2010–2017)" -> "Шерлок")
+ * so strict title token filtering never rejects real videos for missing "(современный)".
+ */
+export function sanitizeCanonicalTitle(rawTitle: string): string {
+  let clean = rawTitle.trim().replace(/^["«']+|["»']+$/g, '').trim();
+  const trailingQualifierRe =
+    /\s*\((?:(?:теле)?сериал|мини-сериал|мультсериал|мультфильм|мультик|фильм|аниме|дорама|современн[^)]*|стар(?:ый|ая|ое)[^)]*|нов(?:ый|ая|ое)[^)]*|британск[^)]*|английск[^)]*|американск[^)]*|корейск[^)]*|японск[^)]*|русск[^)]*|советск[^)]*|bbc|netflix|hbo|disney|tv\s+series|series|movie|film|\d{4}(?:\s*[-–—]\s*\d{4})?)[^)]*\)\s*$/i;
+
+  for (let i = 0; i < 3; i += 1) {
+    const next = clean.replace(trailingQualifierRe, '').trim();
+    if (next === clean || next.length < 2) break;
+    clean = next;
+  }
+
+  return clean.replace(/\s+/g, ' ').trim();
+}
+
 function normalizeUrlKey(url: string): string {
   return url.trim().toLowerCase().replace(/\/+$/, '');
 }
@@ -396,13 +432,17 @@ export function parseGigaChatIntent(
         : typeof obj.corrected === 'string' && obj.corrected.trim().length >= 2
           ? obj.corrected.trim()
           : cleanFallback;
-  const canonicalTitle = canonicalRaw.slice(0, 120);
+  const canonicalSanitized = sanitizeCanonicalTitle(canonicalRaw);
+  const canonicalTitle = (canonicalSanitized.length >= 2 ? canonicalSanitized : canonicalRaw).slice(
+    0,
+    120,
+  );
 
   const originalRaw =
     typeof obj.originalTitle === 'string' && obj.originalTitle.trim().length >= 2
-      ? obj.originalTitle.trim().slice(0, 120)
+      ? sanitizeCanonicalTitle(obj.originalTitle.trim()).slice(0, 120)
       : typeof obj.alt === 'string' && obj.alt.trim().length >= 2
-        ? obj.alt.trim().slice(0, 120)
+        ? sanitizeCanonicalTitle(obj.alt.trim()).slice(0, 120)
         : undefined;
   const originalTitle =
     originalRaw && normalizeTitleKey(originalRaw) !== normalizeTitleKey(canonicalTitle)
@@ -415,7 +455,7 @@ export function parseGigaChatIntent(
 
   const pushSuggestion = (candidate: unknown) => {
     if (typeof candidate !== 'string') return;
-    const clean = candidate.trim().slice(0, 120);
+    const clean = sanitizeCanonicalTitle(candidate).slice(0, 120);
     if (clean.length < 2) return;
     const key = normalizeTitleKey(clean);
     if (!key || key === queryKey || didYouMeanSet.has(key)) return;
@@ -701,9 +741,10 @@ function buildFilterRulesForType(contentType: MediaContentType): string {
     case 'cartoon':
       return [
         'ПОЛЬЗОВАТЕЛЬ ИЩЕТ МУЛЬТФИЛЬМ / МУЛЬТСЕРИАЛ для просмотра и скачивания БЕЗ РЕКЛАМЫ внутри приложения.',
-        'Приоритет ранжирования:',
-        '1) Полные мультфильмы на VK Видео и Rutube, плейлисты Rutube с сериями.',
-        '2) Профильные прямые источники с сериями.',
+        'СТРОГИЙ ПРИОРИТЕТ РАНЖИРОВАНИЯ (сверху вниз):',
+        '1) ПЕРВЫМИ В СПИСКЕ — плейлисты Rutube с сериями и полные подборки «все серии» / полные сезоны / полнометражные мультфильмы на VK Видео и Rutube.',
+        '2) ВТОРЫМИ (СРАЗУ ПОД «ВСЕ СЕРИИ») — отдельные чистые серии мультсериала (например «1 сезон 1 серия», «2 серия» и т.п.) на VK Видео и Rutube, чтобы пользователь мог скачать одну серию вместо 10-часового сборника!',
+        '3) ТРЕТЬИМИ — профильные прямые источники с сериями.',
         'СТРОГО отсеивай: трейлеры, обзоры, реакции, стримы, пародии, летсплеи и фанатские нарезки.',
       ].join('\n');
     case 'anime':
@@ -711,8 +752,8 @@ function buildFilterRulesForType(contentType: MediaContentType): string {
         'ПОЛЬЗОВАТЕЛЬ ИЩЕТ АНИМЕ для просмотра и скачивания БЕЗ РЕКЛАМЫ прямо внутри приложения.',
         'СТРОГИЙ ПРИОРИТЕТ РАНЖИРОВАНИЯ (сверху вниз):',
         '1) ПЕРВЫМИ В СПИСКЕ — специализированные аниме-площадки с сериями и озвучками (AniLibria, AnimeVost, YummyAnime, Anime365, AnimeGO). Обязательно выбирай именно НУЖНЫЙ сезон!',
-        '2) ВТОРЫМИ — плейлисты Rutube с сериями (ПЛЕЙЛИСТ N сер.).',
-        '3) ТРЕТЬИМИ — чистые полные серии/сезоны на VK Видео и Rutube (максимум 1 видео от одного канала).',
+        '2) ВТОРЫМИ — плейлисты Rutube с сериями (ПЛЕЙЛИСТ N сер.) и подборки «все серии».',
+        '3) ТРЕТЬИМИ — чистые отдельные полные серии на VK Видео и Rutube (максимум 1 видео от одного канала).',
         'СТРОГО отсеивай: стримы и совместные просмотры («Смотрим аниме», стримеры вроде Элеонора FM / kinka_kinka), реакции, переозвучки/озвучки глав манги, опенинги/эндинги, AMV, эдиты, обзоры, трейлеры, фильмы-продолжения (если нужен 1 сезон) и ДРУГИЕ СЕЗОНЫ!',
       ].join('\n');
     case 'series':
@@ -720,8 +761,8 @@ function buildFilterRulesForType(contentType: MediaContentType): string {
         'ПОЛЬЗОВАТЕЛЬ ИЩЕТ ТЕЛЕСЕРИАЛ для просмотра и скачивания БЕЗ РЕКЛАМЫ прямо внутри приложения.',
         'СТРОГИЙ ПРИОРИТЕТ РАНЖИРОВАНИЯ (сверху вниз):',
         '1) ПЕРВЫМИ В СПИСКЕ — плейлисты Rutube с сериями (ПЛЕЙЛИСТ N сер.) и прямые потоки серий (удобный посерийный просмотр и скачивание по сезонам внутри приложения).',
-        '2) ВТОРЫМИ — полные сезоны и отдельные полные серии на VK Видео (прямая загрузка в MP4 в 1 клик — обязательно оставь 4–8 лучших вариантов с VK Видео!).',
-        '3) ТРЕТЬИМИ — полные серии и подборки на Rutube и других видеохостингах.',
+        '2) ВТОРЫМИ — полные сезоны и подборки «все серии» на VK Видео и Rutube.',
+        '3) ТРЕТЬИМИ (СРАЗУ ПОД «ВСЕ СЕРИИ») — отдельные чистые полные серии («1 сезон 1 серия», «2 серия» и т.д.) на VK Видео и Rutube, чтобы пользователь мог смотреть и скачивать сериал по сериям!',
         'СТРОГО отсеивай: трейлеры, обзоры, разборы, пересказы сюжета, нарезки моментов, интервью, реакции, стримы, посторонние сериалы (например «Менталистка» ≠ «Менталист») и чужие сезоны, если указан конкретный сезон.',
       ].join('\n');
     case 'music':
@@ -1011,7 +1052,15 @@ function isCleanCandidateForMedia(params: {
   const isMultiEpisodePlaylist = Boolean(item.hasEpisodes && (item.episodesCount ?? 0) >= 2);
   if (!isMultiEpisodePlaylist && !isAnimePlatform(item.platform)) {
     const dur = item.durationSeconds ?? 0;
-    const minSec = contentType === 'movie' ? 2400 : 600;
+    const isSingleEp = isIndividualEpisode(item);
+    const minSec =
+      contentType === 'movie'
+        ? 2400
+        : contentType === 'cartoon'
+          ? 300
+          : isSingleEp
+            ? 420
+            : 600;
     if (dur > 0 && dur < minSec) return false;
   }
 
@@ -1117,7 +1166,7 @@ export function ensureBalancedMultiSourceResults(params: {
   ].filter((g) => g.length > 0);
 
   const requestedSeason = extractRequestedSeason(query);
-  const maxPerChannel = contentType === 'series' ? 2 : 1;
+  const maxPerChannel = contentType === 'series' || contentType === 'cartoon' ? 3 : 1;
 
   // 1. Deduplicate kept results, enforce in-app playability, season & junk filtering, and per-channel caps
   const seenUrls = new Set<string>();
@@ -1201,8 +1250,8 @@ export function ensureBalancedMultiSourceResults(params: {
     }
   }
 
-  // 3. For Series: ensure multi-episode Rutube playlists (>= 2 eps) aren't accidentally dropped
-  if (contentType === 'series' && scope !== 'vk') {
+  // 3. For Series & Cartoons: ensure multi-episode Rutube playlists (>= 2 eps) aren't accidentally dropped
+  if ((contentType === 'series' || contentType === 'cartoon') && scope !== 'vk') {
     const existingPlaylistCount = cleaned.filter(
       (r) => r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2,
     ).length;
@@ -1255,8 +1304,7 @@ export function ensureBalancedMultiSourceResults(params: {
       let added = 0;
       for (const { item } of vkRescues) {
         if (added >= minVkTarget - existingVkCount) break;
-        const isMarathon =
-          (item.durationSeconds ?? 0) >= 7200 || /все\s+серии/i.test(item.title);
+        const isMarathon = isAllEpisodesCollection(item);
         const tagged: VideoSearchResult = {
           ...item,
           aiTag:
@@ -1272,7 +1320,36 @@ export function ensureBalancedMultiSourceResults(params: {
     }
   }
 
+  // 4b. For Series & Cartoons: ensure BOTH "все серии" collections AND individual episodes are present
+  //     when available in candidates (prevents returning ONLY 60GB marathons with 0 single episodes!).
+  if (contentType === 'series' || contentType === 'cartoon') {
+    const existingSingleEpCount = cleaned.filter((r) => isIndividualEpisode(r)).length;
+    const minSingleEpTarget = 4;
+    if (existingSingleEpCount < minSingleEpTarget) {
+      const singleEpRescues = candidates
+        .filter((c) => isIndividualEpisode(c) && !seenUrls.has(normalizeUrlKey(c.url)))
+        .map((c) => ({
+          item: c,
+          score: scoreDirectVideoRelevance(c, tokenGroups, requestedSeason, contentType, query),
+        }))
+        .filter((x) => x.score > 0)
+        .sort((a, b) => b.score - a.score);
+
+      let added = 0;
+      for (const { item } of singleEpRescues) {
+        if (added >= minSingleEpTarget - existingSingleEpCount) break;
+        const tagged: VideoSearchResult = {
+          ...item,
+          aiTag: item.aiTag || `${platformLabel(item.platform)} · Отдельная серия`,
+        };
+        if (tryPush(tagged)) added += 1;
+      }
+    }
+  }
+
   // 5. Enforce clean, content-type-aware final ordering (100% in-app playable!)
+  //    Rule: for episodic content (series, cartoon, anime), ALWAYS rank multi-episode playlists
+  //    and "все серии" compilations ABOVE individual episodes!
   if (contentType === 'anime' && scope !== 'vk' && scope !== 'rutube') {
     const animeCatalogs = cleaned
       .filter((r) => isAnimePlatform(r.platform))
@@ -1285,25 +1362,40 @@ export function ensureBalancedMultiSourceResults(params: {
         !isAnimePlatform(r.platform) &&
         !(r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2),
     );
-    return [...animeCatalogs, ...rutubePlaylists, ...remaining];
+    const allEpsRemaining = remaining.filter((r) => isAllEpisodesCollection(r));
+    const singleEpsRemaining = remaining.filter((r) => !isAllEpisodesCollection(r));
+    return [...animeCatalogs, ...rutubePlaylists, ...allEpsRemaining, ...singleEpsRemaining];
   }
 
   if (contentType === 'series' && scope !== 'vk' && scope !== 'rutube') {
-    const multiEpisodePlaylists = cleaned.filter(
-      (r) =>
-        (r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2) ||
-        (r.platform === 'web' && r.downloadableHint === 'extractor'),
+    const isPlaylistOrExtractor = (r: VideoSearchResult) =>
+      (r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2) ||
+      (r.platform === 'web' && r.downloadableHint === 'extractor');
+    const multiEpisodePlaylists = cleaned.filter(isPlaylistOrExtractor);
+    const directItems = cleaned.filter((r) => !isPlaylistOrExtractor(r));
+    const allEpsVk = directItems.filter((r) => r.platform === 'vk' && isAllEpisodesCollection(r));
+    const allEpsOther = directItems.filter((r) => r.platform !== 'vk' && isAllEpisodesCollection(r));
+    const singleVk = directItems.filter((r) => r.platform === 'vk' && !isAllEpisodesCollection(r));
+    const singleOther = directItems.filter((r) => r.platform !== 'vk' && !isAllEpisodesCollection(r));
+    return [...multiEpisodePlaylists, ...allEpsVk, ...allEpsOther, ...singleVk, ...singleOther];
+  }
+
+  if (
+    contentType === 'cartoon' ||
+    ((contentType === 'series' || contentType === 'anime') && (scope === 'vk' || scope === 'rutube'))
+  ) {
+    const isPlaylist = (r: VideoSearchResult) =>
+      (r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2) ||
+      (r.platform === 'web' && r.downloadableHint === 'extractor') ||
+      (isAnimePlatform(r.platform) && Boolean(r.hasEpisodes));
+    const playlists = cleaned.filter(isPlaylist);
+    const nonPlaylists = cleaned.filter((r) => !isPlaylist(r));
+    const allEpsCompilations = nonPlaylists.filter((r) => isAllEpisodesCollection(r));
+    const otherFeatures = nonPlaylists.filter(
+      (r) => !isAllEpisodesCollection(r) && !isIndividualEpisode(r),
     );
-    const vkItems = cleaned.filter((r) => r.platform === 'vk');
-    const remaining = cleaned.filter(
-      (r) =>
-        r.platform !== 'vk' &&
-        !(
-          (r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2) ||
-          (r.platform === 'web' && r.downloadableHint === 'extractor')
-        ),
-    );
-    return [...multiEpisodePlaylists, ...vkItems, ...remaining];
+    const individualEps = nonPlaylists.filter((r) => isIndividualEpisode(r));
+    return [...playlists, ...allEpsCompilations, ...otherFeatures, ...individualEps];
   }
 
   if (contentType === 'movie') {
@@ -1511,12 +1603,13 @@ export async function searchVideosWithGigaChat(
           '}',
           '',
           'ЖЕЛЕЗНЫЕ ПРАВИЛА:',
-          '1. ОПЕЧАТКИ И СМЕШАННЫЕ НАЗВАНИЯ: НИКОГДА не выдумывай несуществующий фильм! Если пользователь смешал два названия (например «тиокеанский горизонт» или «глубоководный рубеж»), такого фильма НЕТ — в "didYouMean" ОБЯЗАТЕЛЬНО верни оба реальных фильма: ["Тихоокеанский рубеж", "Глубоководный горизонт"], а в "canonicalTitle" поставь наиболее вероятный РЕАЛЬНЫЙ фильм (например «Тихоокеанский рубеж»).',
-          '2. Если в «Досье» или «Фактах» указано «телесериал», «сериал», «сезонов», «серий», «TV Series» — ВСЕГДА ставь "contentType": "series"!',
-          '3. Если в фактах «аниме», «аниме-сериал», «манга», «ранобэ» — ставь "contentType": "anime".',
-          '4. Если в фактах «мультфильм» / «мультсериал» — ставь "contentType": "cartoon".',
-          '5. Если пользователь ищет обзор, гайд, урок, интервью, подкаст, рецепт, стрим, прохождение игры — ставь "contentType": "video".',
-          '6. Для "series" включай в webQueries запросы на плейлисты Rutube (например «Менталист rutube плейлист все серии», «Менталист 2 сезон rutube плейлист»).',
+          '1. ЗАПРОСЫ В СВОБОДНОЙ ФОРМЕ (описание сюжета/героя/эпохи, например «сериал с шерлоком холмсом современный» или «аниме про девушку в аптеке»): ОБЯЗАТЕЛЬНО опирайся на «Досье» и «Факты из поисковика», чтобы назвать ТОЧНОЕ ОФИЦИАЛЬНОЕ название реального произведения (например "canonicalTitle": "Шерлок", "originalTitle": "Sherlock", "didYouMean": ["Шерлок", "Элементарно"]). НИКОГДА не дописывай в "canonicalTitle" пояснения в скобках, прилагательные или годы вроде «Шерлок (современный)» или «Шерлок (2010)» — пиши строго чистое официальное название!',
+          '2. ОПЕЧАТКИ И СМЕШАННЫЕ НАЗВАНИЯ: НИКОГДА не выдумывай несуществующий фильм! Если пользователь смешал два названия (например «тиокеанский горизонт» или «глубоководный рубеж»), такого фильма НЕТ — в "didYouMean" ОБЯЗАТЕЛЬНО верни оба реальных фильма: ["Тихоокеанский рубеж", "Глубоководный горизонт"], а в "canonicalTitle" поставь наиболее вероятный РЕАЛЬНЫЙ фильм (например «Тихоокеанский рубеж»).',
+          '3. Если в «Досье» или «Фактах» указано «телесериал», «сериал», «сезонов», «серий», «TV Series» — ВСЕГДА ставь "contentType": "series"!',
+          '4. Если в фактах «аниме», «аниме-сериал», «манга», «ранобэ» — ставь "contentType": "anime".',
+          '5. Если в фактах «мультфильм» / «мультсериал» — ставь "contentType": "cartoon".',
+          '6. Если пользователь ищет обзор, гайд, урок, интервью, подкаст, рецепт, стрим, прохождение игры — ставь "contentType": "video".',
+          '7. Для "series", "cartoon" (мультсериалов) и "anime" включай в "searchQueries" как поиск «все серии», так и поиск по отдельным сериям («<название> 1 серия»), а в "webQueries" — запросы на плейлисты Rutube (например «Шерлок rutube плейлист все серии»).',
           depthInstruction,
         ]
           .filter(Boolean)
@@ -1527,6 +1620,9 @@ export async function searchVideosWithGigaChat(
         content: [
           `Фильтр площадок: ${scopeHint}`,
           `Запрос пользователя: ${query}`,
+          recon.resolvedTitles && recon.resolvedTitles.length > 0
+            ? `Вероятные официальные названия из интернета: ${recon.resolvedTitles.slice(0, 4).join(', ')}`
+            : '',
           recon.inferredTypeHint
             ? `Предварительный сигнал поисковика по энциклопедиям: ${mediaTypeLabel(recon.inferredTypeHint)} (${recon.inferredTypeHint})`
             : '',
@@ -1545,6 +1641,38 @@ export async function searchVideosWithGigaChat(
   accumulateUsage(intentRes);
 
   const intent = parseGigaChatIntent(intentRes.content, query, scope);
+
+  // If the user wrote a free-form natural-language description and web recon resolved a concrete title,
+  // prevent the model from keeping descriptive filler as canonicalTitle (which would reject all real videos).
+  if (
+    recon.resolvedTitles &&
+    recon.resolvedTitles.length > 0 &&
+    isFreeFormDescriptiveQuery(query)
+  ) {
+    if (
+      isFreeFormDescriptiveQuery(intent.canonicalTitle) ||
+      normalizeTitleKey(intent.canonicalTitle) === normalizeTitleKey(query)
+    ) {
+      const resolvedPrimary = sanitizeCanonicalTitle(recon.resolvedTitles[0]);
+      if (resolvedPrimary.length >= 2) {
+        intent.canonicalTitle = resolvedPrimary;
+        if (!intent.searchQueries.some((q) => normalizeTitleKey(q) === normalizeTitleKey(resolvedPrimary))) {
+          intent.searchQueries = [resolvedPrimary, ...intent.searchQueries].slice(0, 3);
+        }
+      }
+    }
+    for (const candidateTitle of recon.resolvedTitles.slice(0, 3)) {
+      const cleanCand = sanitizeCanonicalTitle(candidateTitle);
+      if (
+        cleanCand.length >= 2 &&
+        normalizeTitleKey(cleanCand) !== normalizeTitleKey(query) &&
+        !intent.didYouMean.some((d) => normalizeTitleKey(d) === normalizeTitleKey(cleanCand))
+      ) {
+        intent.didYouMean.push(cleanCand);
+      }
+    }
+    intent.didYouMean = intent.didYouMean.slice(0, 4);
+  }
 
   // Grounding safeguard: if live encyclopedia recon unambiguously found a TV series or anime
   // and the user did not explicitly ask for a movie, never let a weak model misclassify it as "movie"!
@@ -1714,7 +1842,8 @@ export async function searchVideosWithGigaChat(
     ...intent.didYouMean.map((t) => extractTitleTokens(t)),
   ].filter((g) => g.length > 0);
   const requestedSeason = extractRequestedSeason(query);
-  const maxPerChannel = intent.contentType === 'series' ? 2 : 1;
+  const maxPerChannel =
+    intent.contentType === 'series' || intent.contentType === 'cartoon' ? 3 : 1;
 
   const animeCatalogs: VideoSearchResult[] = [];
   const rutubePlaylists: VideoSearchResult[] = [];
@@ -1809,12 +1938,40 @@ export async function searchVideosWithGigaChat(
       scoreDirectVideoRelevance(a, tokenGroups, requestedSeason, intent.contentType, query),
   );
 
+  // For episodic types (series, cartoon, anime), ensure BOTH "все серии" compilations AND individual
+  // episodes make it into the 36-item review table (so giant compilations never crowd out all episodes).
+  const pickBalancedDirectBucket = (items: VideoSearchResult[], limit: number): VideoSearchResult[] => {
+    if (intent.contentType !== 'series' && intent.contentType !== 'cartoon' && intent.contentType !== 'anime') {
+      return items.slice(0, limit);
+    }
+    const allEps = items.filter((it) => isAllEpisodesCollection(it));
+    const singleEps = items.filter((it) => isIndividualEpisode(it));
+    const others = items.filter((it) => !isAllEpisodesCollection(it) && !isIndividualEpisode(it));
+    const maxAll = Math.max(4, Math.ceil(limit * 0.5));
+    const maxSingle = Math.max(4, Math.floor(limit * 0.4));
+    const picked: VideoSearchResult[] = [
+      ...allEps.slice(0, maxAll),
+      ...others.slice(0, Math.max(2, limit - maxAll - maxSingle)),
+      ...singleEps.slice(0, maxSingle),
+    ];
+    const pickedKeys = new Set(picked.map((it) => normalizeUrlKey(it.url)));
+    for (const it of items) {
+      if (picked.length >= limit) break;
+      const k = normalizeUrlKey(it.url);
+      if (!pickedKeys.has(k)) {
+        pickedKeys.add(k);
+        picked.push(it);
+      }
+    }
+    return picked.slice(0, limit);
+  };
+
   // Assemble a clean, compact, content-type-prioritized 36-candidate review table
   const topAnime = animeCatalogs.slice(0, 16);
   const topPlaylists = rutubePlaylists.slice(0, 6);
   const topDirectWeb = directWebStreams.slice(0, 4);
-  const topVk = vkVideos.slice(0, 16);
-  const topRutube = rutubeVideos.slice(0, 10);
+  const topVk = pickBalancedDirectBucket(vkVideos, 16);
+  const topRutube = pickBalancedDirectBucket(rutubeVideos, 12);
   const topOther = otherVideos.slice(0, 6);
 
   if (intent.contentType === 'anime') {
@@ -1824,7 +1981,7 @@ export async function searchVideosWithGigaChat(
     for (const v of topVk.slice(0, 8)) pushCandidate(v);
     for (const r of topRutube.slice(0, 6)) pushCandidate(r);
     for (const o of topOther) pushCandidate(o);
-  } else if (intent.contentType === 'series') {
+  } else if (intent.contentType === 'series' || intent.contentType === 'cartoon') {
     for (const p of topPlaylists) pushCandidate(p);
     for (const w of topDirectWeb) pushCandidate(w);
     for (const v of topVk) pushCandidate(v);
@@ -1832,7 +1989,7 @@ export async function searchVideosWithGigaChat(
     for (const a of topAnime) pushCandidate(a);
     for (const o of topOther) pushCandidate(o);
   } else {
-    // Movies, cartoons, music, regular video: direct full-length VK/Rutube first!
+    // Movies, music, regular video: direct full-length VK/Rutube first!
     for (const v of topVk) pushCandidate(v);
     for (const r of topRutube) pushCandidate(r);
     for (const p of topPlaylists) pushCandidate(p);

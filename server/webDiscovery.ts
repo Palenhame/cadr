@@ -9,6 +9,10 @@ import {
   formatDuration,
   isSafeHttpUrl,
 } from '../src/shared/videoUtils.ts';
+import {
+  isFreeFormDescriptiveQuery,
+  stemToken,
+} from '../src/shared/searchRelevance.ts';
 import { safeFetch } from './security.ts';
 import { fetchAndSmartParsePage } from './smartWebParser.ts';
 
@@ -153,7 +157,10 @@ export interface WebDiscoveryLink {
   snippet?: string;
 }
 
-export function parseDuckDuckGoHtmlResults(html: string): WebDiscoveryLink[] {
+export function parseDuckDuckGoHtmlResults(
+  html: string,
+  options: { includeInfoDomains?: boolean } = {},
+): WebDiscoveryLink[] {
   const results: WebDiscoveryLink[] = [];
   const seen = new Set<string>();
 
@@ -173,7 +180,8 @@ export function parseDuckDuckGoHtmlResults(html: string): WebDiscoveryLink[] {
     if (href.startsWith('//')) {
       href = `https:${href}`;
     }
-    if (!isSafeHttpUrl(href) || isNonWatchInfoDomain(href)) continue;
+    if (!isSafeHttpUrl(href)) continue;
+    if (!options.includeInfoDomains && isNonWatchInfoDomain(href)) continue;
 
     const norm = href.toLowerCase();
     if (seen.has(norm)) continue;
@@ -493,6 +501,7 @@ export interface EntityReconResult {
   facts: EntityReconFact[];
   inferredTypeHint?: MediaContentType;
   dossierSummary?: string;
+  resolvedTitles?: string[];
 }
 
 const RECON_AUTHORITY_HOSTS = [
@@ -506,6 +515,65 @@ const RECON_AUTHORITY_HOSTS = [
   'world-art.ru',
   'themoviedb.org',
 ];
+
+const FREEFORM_FILLER_TOKENS = new Set([
+  'сериал',
+  'сериала',
+  'сериалы',
+  'фильм',
+  'фильма',
+  'фильмы',
+  'кино',
+  'мультфильм',
+  'мультфильма',
+  'мультсериал',
+  'мультик',
+  'аниме',
+  'дорама',
+  'про',
+  'где',
+  'как',
+  'что',
+  'это',
+  'называется',
+  'подскажи',
+  'напомни',
+  'вспомни',
+  'который',
+  'которая',
+  'которое',
+  'которые',
+  'главной',
+  'роли',
+  'главный',
+  'герой',
+  'смотреть',
+  'онлайн',
+]);
+
+/**
+ * Extracts a clean official media title from a Wikipedia / Kinopoisk / Shikimori / IMDB search result title
+ * (e.g. "Шерлок (телесериал) — Википедия" -> "Шерлок", "Монолог фармацевта (сериал, 2023) — Кинопоиск" -> "Монолог фармацевта").
+ */
+export function extractCleanMediaTitleFromReconTitle(rawTitle: string): string {
+  let clean = rawTitle
+    .replace(/\s*[—–|]\s*(?:Википедия|Wikipedia|Кинопоиск|Kinopoisk|IMDb|Shikimori|Шикимори|MyShows|Film\.ru|Кино-Театр\.Ру).*$/i, '')
+    .replace(/\s*:\s*смотреть\s+онлайн.*$/i, '')
+    .replace(/\s+смотреть\s+онлайн.*$/i, '')
+    .trim();
+
+  // Strip trailing parenthetical media/year disambiguators like "(телесериал)", "(сериал, 2010–2017)", "(фильм, 2016)"
+  clean = clean
+    .replace(
+      /\s*\((?:(?:теле)?сериал|мини-сериал|мультсериал|мультфильм|фильм|аниме|дорама|значения|список\s+эпизодов|сезон[^)]*|tv\s+series|film|movie|\d{4}(?:\s*[-–—]\s*\d{4})?)[^)]*\)\s*$/i,
+      '',
+    )
+    .replace(/^["«']+|["»']+$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  return clean;
+}
 
 /**
  * Pure heuristic over live web reconnaissance snippets to detect media type
@@ -543,9 +611,166 @@ function normalizeReconText(value: string): string {
     .trim();
 }
 
-async function fetchWikipediaReconData(cleanQuery: string): Promise<{
+function reconTokenMatchesWords(token: string, tokenStem: string, words: string[]): boolean {
+  for (const w of words) {
+    if (w === token || w.includes(token)) return true;
+    if (tokenStem.length >= 4) {
+      const wStem = stemToken(w);
+      if (wStem === tokenStem || w.startsWith(tokenStem) || (wStem.length >= 4 && token.startsWith(wStem))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export interface WikipediaReconItem {
+  title: string;
+  snippet?: string;
+}
+
+export interface ScoredWikipediaReconItem {
+  item: WikipediaReconItem;
+  score: number;
+  matchedTokens: number;
+  tokenRatio: number;
+}
+
+/**
+ * Pure scorer for Russian Wikipedia search results.
+ * - For normal title queries: strictly scores by article TITLE first so typos/mix-ups don't get poisoned.
+ * - For free-form natural-language queries ("сериал с шерлоком холмсом современный", "аниме про девушку в аптеке"):
+ *   matches stemmed descriptive tokens across BOTH title and snippet and prioritizes actual media articles.
+ */
+export function scoreWikipediaReconItems(
+  items: WikipediaReconItem[],
+  searchTerm: string,
+  freeForm: boolean,
+): ScoredWikipediaReconItem[] {
+  const queryNorm = normalizeReconText(searchTerm);
+  const allQueryTokens = queryNorm.split(' ').filter((w) => w.length >= 3);
+  const queryTokens = freeForm
+    ? allQueryTokens.filter((w) => !FREEFORM_FILLER_TOKENS.has(w))
+    : allQueryTokens;
+  const effectiveTokens = queryTokens.length > 0 ? queryTokens : allQueryTokens;
+  const effectiveStems = effectiveTokens.map(stemToken);
+
+  const wantsSeries = /(?:сериал|телесериал|сезон|сери)/i.test(queryNorm);
+  const wantsAnime = /(?:аниме|манг|ранобэ)/i.test(queryNorm);
+  const wantsCartoon = /(?:мультфильм|мультик|мультсериал)/i.test(queryNorm);
+  const wantsMovie = /(?:фильм|кино)/i.test(queryNorm);
+
+  const scoredItems = items.map((item, idx) => {
+    const titleNorm = normalizeReconText(item.title);
+    const titleWithoutParen = normalizeReconText(item.title.replace(/\([^)]*\)/g, ''));
+    const titleWords = titleNorm.split(' ').filter(Boolean);
+    const snippetClean = item.snippet ? stripHtml(item.snippet) : '';
+    const snippetWords = normalizeReconText(snippetClean).split(' ').filter(Boolean);
+    const combinedWords = [...titleWords, ...snippetWords];
+
+    const matchedTitleTokens = effectiveTokens.filter((t, i) =>
+      reconTokenMatchesWords(t, effectiveStems[i], titleWords),
+    ).length;
+    const matchedCombinedTokens = effectiveTokens.filter((t, i) =>
+      reconTokenMatchesWords(t, effectiveStems[i], combinedWords),
+    ).length;
+
+    const titleTokenRatio = effectiveTokens.length > 0 ? matchedTitleTokens / effectiveTokens.length : 0;
+    const combinedTokenRatio =
+      effectiveTokens.length > 0 ? matchedCombinedTokens / effectiveTokens.length : 0;
+
+    const isMediaParen = /\((?:телесериал|мини-сериал|сериал|аниме|мультфильм|мультсериал|фильм[^)]*)\)/i.test(
+      item.title,
+    );
+    const isMediaSnippet =
+      /(?:телесериал|мини-сериал|сериал|фильм|мультфильм|мультсериал|аниме|ранобэ|манга|режисс[её]р|телеканал|bbc|netflix|hbo|disney)/i.test(
+        snippetClean,
+      );
+
+    let score = 0;
+
+    if (!freeForm) {
+      if (titleWithoutParen === queryNorm || titleNorm === queryNorm) {
+        score += 120;
+      } else if (titleTokenRatio >= 1) {
+        score += 90;
+      } else if (titleTokenRatio >= 0.5 && matchedTitleTokens >= 1) {
+        score += 45;
+      }
+
+      if (score > 0) {
+        if (isMediaParen) score += 35;
+        if (isMediaSnippet) score += 18;
+      }
+    } else {
+      // Free-form descriptive query: match across title + snippet and strongly favor real media articles!
+      // Trust Wikipedia's own full-text ranking (which sees full article body, e.g. "современный Лондон" in Sherlock!)
+      // and avoid unfairly favoring longer titles over concise official titles like «Шерлок».
+      if (matchedCombinedTokens >= 1 && (combinedTokenRatio >= 0.45 || matchedTitleTokens >= 1)) {
+        score += Math.round(combinedTokenRatio * 60) + Math.min(matchedTitleTokens, 1) * 16;
+        if (isMediaParen) score += 45;
+        if (isMediaSnippet) score += 26;
+        if (wantsSeries && /(?:телесериал|мини-сериал|сериал)/i.test(`${item.title} ${snippetClean}`)) {
+          score += 24;
+        }
+        if (wantsAnime && /(?:аниме|манга|ранобэ)/i.test(`${item.title} ${snippetClean}`)) {
+          score += 24;
+        }
+        if (wantsCartoon && /(?:мультсериал|мультфильм|анимацион)/i.test(`${item.title} ${snippetClean}`)) {
+          score += 24;
+        }
+        if (wantsMovie && /(?:художественный\s+фильм|фильм\s*\()/i.test(`${item.title} ${snippetClean}`)) {
+          score += 20;
+        }
+        const wantsModern = /(?<![\p{L}\p{N}])(?:современн\p{L}*|нов(?:ый|ая|ое|ые)|modern)(?![\p{L}\p{N}])/iu.test(
+          queryNorm,
+        );
+        if (wantsModern) {
+          const itemText = `${item.title} ${snippetClean}`;
+          if (/(?:19[5-9]\d|советск|ливанов|пароди)/i.test(itemText)) {
+            score -= 32;
+          }
+          if (/(?:современн|наши\s+дни|20[12]\d|bbc|netflix|hbo|британск)/i.test(itemText)) {
+            score += 18;
+          }
+        }
+        // In free-form mode, non-media articles (plain character biographies without TV/film context) score lower
+        if (!isMediaParen && !isMediaSnippet) {
+          score -= 35;
+        }
+      }
+    }
+
+    if (score > 0) {
+      if (/список\s+(?:эпизодов|серий|персонажей)/i.test(item.title)) {
+        score -= 40;
+      }
+      if (/значения/i.test(item.title)) {
+        score -= 60;
+      }
+      score -= idx * (freeForm ? 7 : 2);
+    }
+
+    return {
+      item,
+      score,
+      matchedTokens: freeForm ? matchedCombinedTokens : matchedTitleTokens,
+      tokenRatio: freeForm ? combinedTokenRatio : titleTokenRatio,
+    };
+  });
+
+  return scoredItems
+    .filter((x) => x.score >= 45)
+    .sort((a, b) => b.score - a.score);
+}
+
+async function fetchWikipediaReconData(
+  cleanQuery: string,
+  freeForm = false,
+): Promise<{
   facts: EntityReconFact[];
   dossierSummary?: string;
+  resolvedTitles: string[];
 }> {
   // Strip trailing season/episode hints so Wikipedia finds the main show/movie article reliably
   const baseTitle = cleanQuery
@@ -554,72 +779,46 @@ async function fetchWikipediaReconData(cleanQuery: string): Promise<{
     .replace(/\s+/g, ' ')
     .trim();
   const searchTerm = baseTitle.length >= 2 ? baseTitle : cleanQuery;
-  const queryNorm = normalizeReconText(searchTerm);
-  const queryTokens = queryNorm.split(' ').filter((w) => w.length >= 3);
   const wikiHeaders = {
     Accept: 'application/json',
     'User-Agent': 'VideoCatalogRecon/1.0 (https://localhost; media-entity-lookup)',
   };
 
-  try {
-    const url = `https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchTerm)}&format=json&srlimit=6`;
+  const queryWikipedia = async (term: string): Promise<WikipediaReconItem[]> => {
+    const url = `https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(term)}&format=json&srlimit=8`;
     const { response } = await safeFetch(url, { timeoutMs: 4000, headers: wikiHeaders });
-    if (!response.ok) return { facts: [] };
+    if (!response.ok) return [];
     const data = (await response.json()) as {
       query?: { search?: Array<{ title?: string; snippet?: string }> };
     };
-    const items = (data.query?.search ?? []).filter(
-      (item): item is { title: string; snippet?: string } =>
+    return (data.query?.search ?? []).filter(
+      (item): item is WikipediaReconItem =>
         typeof item.title === 'string' && item.title.trim().length > 0,
     );
-    if (items.length === 0) return { facts: [] };
+  };
 
-    // Score each Wikipedia article by TITLE match first so an unrelated article like «Безоар»
-    // is NEVER chosen over «Монолог фармацевта» just because its snippet mentions another TV show!
-    const scoredItems = items.map((item, idx) => {
-      const titleNorm = normalizeReconText(item.title);
-      const titleWithoutParen = normalizeReconText(item.title.replace(/\([^)]*\)/g, ''));
-      const matchedTokens = queryTokens.filter((t) => titleNorm.includes(t)).length;
-      const tokenRatio = queryTokens.length > 0 ? matchedTokens / queryTokens.length : 0;
+  try {
+    let items = await queryWikipedia(searchTerm);
+    let relevantItems = scoreWikipediaReconItems(items, searchTerm, freeForm);
 
-      let score = 0;
-      if (titleWithoutParen === queryNorm || titleNorm === queryNorm) {
-        score += 120;
-      } else if (tokenRatio >= 1) {
-        score += 90;
-      } else if (tokenRatio >= 0.5 && matchedTokens >= 1) {
-        score += 45;
+    // If free-form query had too many filler words ("как называется сериал про ..."), retry with distilled keywords
+    if (freeForm && relevantItems.length === 0) {
+      const distilled = normalizeReconText(searchTerm)
+        .split(' ')
+        .filter((w) => w.length >= 3 && !FREEFORM_FILLER_TOKENS.has(w))
+        .slice(0, 5)
+        .join(' ');
+      if (distilled && distilled !== normalizeReconText(searchTerm)) {
+        const retryItems = await queryWikipedia(distilled);
+        if (retryItems.length > 0) {
+          items = retryItems;
+          relevantItems = scoreWikipediaReconItems(items, searchTerm, true);
+        }
       }
+    }
 
-      // Only apply media disambiguator bonuses when the title actually matches the query
-      if (score > 0) {
-        if (/\((?:телесериал|сериал|аниме|мультфильм|мультсериал|фильм[^)]*)\)/i.test(item.title)) {
-          score += 35;
-        }
-        const snippetClean = item.snippet ? stripHtml(item.snippet) : '';
-        if (/(?:телесериал|сериал|фильм|мультфильм|мультсериал|аниме|ранобэ|манга)/i.test(snippetClean)) {
-          score += 18;
-        }
-        if (/список\s+эпизодов/i.test(item.title)) {
-          score -= 30;
-        }
-        if (/значения/i.test(item.title)) {
-          score -= 50;
-        }
-        score -= idx * 2;
-      }
-
-      return { item, score, matchedTokens, tokenRatio };
-    });
-
-    const relevantItems = scoredItems
-      .filter((x) => x.score >= 45)
-      .sort((a, b) => b.score - a.score);
-
-    // If NO Wikipedia article title matches the query (e.g., mixed-up nonexistent title «тиокеанский горизонт»),
-    // return empty recon so GigaChat recognizes the typo/mix-up instead of being poisoned by unrelated articles!
     if (relevantItems.length === 0) {
-      return { facts: [] };
+      return { facts: [], resolvedTitles: [] };
     }
 
     const facts: EntityReconFact[] = relevantItems.slice(0, 4).map(({ item }) => ({
@@ -627,6 +826,18 @@ async function fetchWikipediaReconData(cleanQuery: string): Promise<{
       title: `${item.title.trim()} — Википедия`,
       snippet: item.snippet ? stripHtml(item.snippet).slice(0, 220) : undefined,
     }));
+
+    const resolvedTitles: string[] = [];
+    const seenResolved = new Set<string>();
+    for (const { item } of relevantItems.slice(0, 4)) {
+      if (/список\s+(?:эпизодов|серий|персонажей)|значения/i.test(item.title)) continue;
+      const clean = extractCleanMediaTitleFromReconTitle(item.title);
+      const key = normalizeReconText(clean);
+      if (clean.length >= 2 && key && !seenResolved.has(key)) {
+        seenResolved.add(key);
+        resolvedTitles.push(clean);
+      }
+    }
 
     const primaryArticle = relevantItems[0]?.item;
 
@@ -655,33 +866,50 @@ async function fetchWikipediaReconData(cleanQuery: string): Promise<{
       }
     }
 
-    return { facts, dossierSummary };
+    return { facts, dossierSummary, resolvedTitles };
   } catch {
-    return { facts: [] };
+    return { facts: [], resolvedTitles: [] };
   }
 }
 
 /**
  * Stage 0 Web Reconnaissance: queries Russian Wikipedia API (search + full intro dossier)
- * AND live search engine BEFORE planning so GigaChat knows for a fact what the title is
- * (series, movie, anime, cartoon, or video), its cast/years/seasons/plot, and what does NOT fit.
+ * AND live search engine BEFORE planning so GigaChat (and Direct Search for free-form queries)
+ * knows for a fact what the title is (series, movie, anime, cartoon, or video), its cast/years/seasons/plot.
  */
 export async function researchEntityViaSearchEngine(rawQuery: string): Promise<EntityReconResult> {
   const clean = rawQuery.trim().slice(0, 120);
   if (clean.length < 2) return { facts: [] };
 
-  // Query Russian Wikipedia API first (zero rate limits, ~180ms, full article summary dossier!)
-  const wikiData = await fetchWikipediaReconData(clean);
+  const freeForm = isFreeFormDescriptiveQuery(clean);
+
+  // For free-form natural-language queries ("сериал с шерлоком холмсом современный",
+  // "аниме про девушку которая разбирается в ядах"), run Wikipedia AND live web search in parallel!
+  const wikiPromise = fetchWikipediaReconData(clean, freeForm);
+  const webReconPromise = freeForm
+    ? fetchSearxngLinks(`${clean} википедия кинопоиск`, 1, 3, true).catch(() => [])
+    : Promise.resolve<WebDiscoveryLink[] | null>(null);
+
+  const [wikiData, initialWebLinks] = await Promise.all([wikiPromise, webReconPromise]);
   const wikiInferred = inferMediaTypeFromReconFacts(wikiData.facts);
 
-  // Only spend a SearXNG search-engine request on Stage 0 Recon if Wikipedia lacked a clear media dossier
-  const needWebReconFallback = !wikiData.dossierSummary || !wikiInferred;
-  const searxLinks = needWebReconFallback
-    ? await fetchSearxngLinks(`${clean} википедия кинопоиск`, 1, 3, true).catch(() => [])
-    : [];
+  let webLinks: WebDiscoveryLink[] = initialWebLinks ?? [];
+
+  // For non-freeform queries, only spend a SearXNG search-engine request if Wikipedia lacked a clear media dossier
+  if (!freeForm && (!wikiData.dossierSummary || !wikiInferred)) {
+    webLinks = await fetchSearxngLinks(`${clean} википедия кинопоиск`, 1, 3, true).catch(() => []);
+  }
+
+  // For free-form queries, if both Wikipedia and SearXNG returned sparse results, fall back to DuckDuckGo HTML
+  if (freeForm && wikiData.resolvedTitles.length === 0 && webLinks.length < 2) {
+    const ddgLinks = await fetchDuckDuckGoLinks(`${clean} википедия кинопоиск`, true).catch(() => []);
+    if (ddgLinks.length > 0) {
+      webLinks = [...webLinks, ...ddgLinks];
+    }
+  }
 
   // Prioritize encyclopedia & cinema database entries (Wikipedia, Kinopoisk, Shikimori, MyShows, IMDB)
-  const sortedSearx = [...searxLinks].sort((a, b) => {
+  const sortedSearx = [...webLinks].sort((a, b) => {
     const score = (u: string) => {
       const host = extractHostnameLabel(u).toLowerCase();
       if (host.includes('wikipedia.org')) return 100;
@@ -711,10 +939,35 @@ export async function researchEntityViaSearchEngine(rawQuery: string): Promise<E
     if (mergedFacts.length >= 8) break;
   }
 
+  // Collect clean resolved media titles from Wikipedia + authority cinema/anime sites
+  const resolvedTitles: string[] = [...wikiData.resolvedTitles];
+  const seenResolved = new Set<string>(resolvedTitles.map(normalizeReconText));
+  for (const l of sortedSearx) {
+    const host = extractHostnameLabel(l.url).toLowerCase();
+    if (!RECON_AUTHORITY_HOSTS.some((h) => host.includes(h))) continue;
+    if (/список\s+(?:эпизодов|серий|персонажей)|значения|подборк|лучших|топ\s+\d/i.test(l.title)) {
+      continue;
+    }
+    const extracted = extractCleanMediaTitleFromReconTitle(l.title);
+    const key = normalizeReconText(extracted);
+    if (
+      extracted.length >= 2 &&
+      extracted.length <= 75 &&
+      key &&
+      !seenResolved.has(key) &&
+      !isFreeFormDescriptiveQuery(extracted)
+    ) {
+      seenResolved.add(key);
+      resolvedTitles.push(extracted);
+      if (resolvedTitles.length >= 5) break;
+    }
+  }
+
   return {
     facts: mergedFacts.slice(0, 8),
     inferredTypeHint: inferMediaTypeFromReconFacts(mergedFacts),
     dossierSummary: wikiData.dossierSummary,
+    resolvedTitles: resolvedTitles.length > 0 ? resolvedTitles : undefined,
   };
 }
 
@@ -1005,7 +1258,10 @@ async function enrichDiscoveredLink(
 
 let lastDdgRequestAt = 0;
 
-async function fetchDuckDuckGoLinks(query: string): Promise<WebDiscoveryLink[]> {
+async function fetchDuckDuckGoLinks(
+  query: string,
+  includeInfoDomains = false,
+): Promise<WebDiscoveryLink[]> {
   const now = Date.now();
   if (now - lastDdgRequestAt < 3500) {
     return [];
@@ -1024,7 +1280,7 @@ async function fetchDuckDuckGoLinks(query: string): Promise<WebDiscoveryLink[]> 
     );
     if (response.status !== 200) return [];
     const html = await response.text();
-    return parseDuckDuckGoHtmlResults(html);
+    return parseDuckDuckGoHtmlResults(html, { includeInfoDomains });
   } catch {
     return [];
   }

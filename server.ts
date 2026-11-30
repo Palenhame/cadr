@@ -1,0 +1,919 @@
+import 'dotenv/config';
+import express from 'express';
+import fs from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { fileURLToPath } from 'node:url';
+import type { EconomyMode, SearchScope, VideoQuality } from './src/shared/types.ts';
+import { fetchReleaseEpisodes } from './server/episodes.ts';
+import { searchVideosWithAI } from './server/geminiSearch.ts';
+import { getGigaChatConfig } from './server/gigachatSearch.ts';
+import {
+  createDriveStreamSession,
+  deleteDriveFile,
+  extractBearerToken,
+  fetchDriveMediaRange,
+  getDriveStreamSession,
+  isValidDriveFileId,
+  listDriveOffloadJobs,
+  restoreLibraryVideoFromDrive,
+  revokeDriveStreamSessions,
+  startDriveOffload,
+} from './server/googleDrive.ts';
+import {
+  getPreviewSession,
+  resolvePreviewSession,
+  rewriteHlsManifest,
+} from './server/preview.ts';
+import {
+  assertSafeExternalUrl,
+  isValidSafeId,
+  resolveSafeVideoPath,
+  safeFetch,
+} from './server/security.ts';
+import {
+  clearSearchCache,
+  deleteLibraryVideo,
+  ensureStorageDirs,
+  getLibraryVideoById,
+  getLibraryVideos,
+  getTokenStats,
+  updateLibraryVideoProgress,
+  VIDEOS_DIR,
+} from './server/storage.ts';
+import {
+  cancelDownloadJob,
+  clearFinishedDownloadJobs,
+  getDownloadJob,
+  listDownloadJobs,
+  startVideoDownload,
+} from './server/videoDownloader.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+async function startServer() {
+  await ensureStorageDirs();
+
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '64kb' }));
+
+  const parseSearchDepthAndExcludes = (body: Record<string, unknown>) => {
+    const rawDepth = typeof body.depth === 'number' ? Math.floor(body.depth) : 1;
+    const depth = Number.isFinite(rawDepth) ? Math.max(1, Math.min(5, rawDepth)) : 1;
+    const excludeUrls: string[] = [];
+    if (Array.isArray(body.excludeUrls)) {
+      for (const item of body.excludeUrls) {
+        if (typeof item === 'string') {
+          const clean = item.trim();
+          if (clean.length > 0 && clean.length <= 500) {
+            excludeUrls.push(clean);
+          }
+        }
+        if (excludeUrls.length >= 200) break;
+      }
+    }
+    return { depth, excludeUrls };
+  };
+
+  // --- AI Video Search (with VK Video & Rutube Priority + Token Cache) ---
+  app.post('/api/search', async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const query = typeof body.query === 'string' ? body.query.trim() : '';
+      const rawScope = body.scope;
+      const scope: SearchScope =
+        rawScope === 'vk' ||
+        rawScope === 'rutube' ||
+        rawScope === 'movies' ||
+        rawScope === 'anime' ||
+        rawScope === 'all'
+          ? rawScope
+          : 'priority';
+      const economyMode: EconomyMode =
+        body.economyMode === 'gigachat'
+          ? 'gigachat'
+          : body.economyMode === 'balanced'
+            ? 'balanced'
+            : body.economyMode === 'direct' || body.economyMode === 'direct_rutube'
+              ? 'direct'
+              : 'ultra';
+      const forceRefresh = body.forceRefresh === true;
+      const { depth, excludeUrls } = parseSearchDepthAndExcludes(body);
+
+      if (!query) {
+        res.status(400).json({ error: 'Введите запрос для поиска видео' });
+        return;
+      }
+
+      const result = await searchVideosWithAI({
+        query,
+        scope,
+        economyMode,
+        forceRefresh,
+        depth,
+        excludeUrls,
+      });
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Ошибка поиска видео через нейросеть';
+      const status =
+        message.includes('API-ключ') || message.includes('API_KEY')
+          ? 503
+          : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+            ? 429
+            : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Streaming Search Progress (NDJSON) for GigaChat Deep Search & Live Status ---
+  app.post('/api/search/stream', async (req, res) => {
+    const body = req.body as Record<string, unknown>;
+    const query = typeof body.query === 'string' ? body.query.trim() : '';
+    const rawScope = body.scope;
+    const scope: SearchScope =
+      rawScope === 'vk' ||
+      rawScope === 'rutube' ||
+      rawScope === 'movies' ||
+      rawScope === 'anime' ||
+      rawScope === 'all'
+        ? rawScope
+        : 'priority';
+    const economyMode: EconomyMode =
+      body.economyMode === 'gigachat'
+        ? 'gigachat'
+        : body.economyMode === 'balanced'
+          ? 'balanced'
+          : body.economyMode === 'direct' || body.economyMode === 'direct_rutube'
+            ? 'direct'
+            : 'ultra';
+    const forceRefresh = body.forceRefresh === true;
+    const { depth, excludeUrls } = parseSearchDepthAndExcludes(body);
+
+    if (!query) {
+      res.status(400).json({ error: 'Введите запрос для поиска видео' });
+      return;
+    }
+
+    res.status(200);
+    res.setHeader('Content-Type', 'application/x-ndjson; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    res.on('close', () => {
+      closed = true;
+    });
+
+    const writeLine = (payload: unknown) => {
+      if (closed || res.writableEnded) return;
+      res.write(`${JSON.stringify(payload)}\n`);
+    };
+
+    try {
+      const result = await searchVideosWithAI({
+        query,
+        scope,
+        economyMode,
+        forceRefresh,
+        depth,
+        excludeUrls,
+        onProgress: (event) => {
+          writeLine({ type: 'progress', event });
+        },
+      });
+      writeLine({ type: 'result', data: result });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Ошибка поиска видео через нейросеть';
+      writeLine({ type: 'error', error: message });
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // --- Episode List Provider (0 LLM tokens: AniLibria, AnimeVost, YummyAnime) ---
+  app.get('/api/episodes', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Укажите ссылку на релиз' });
+      return;
+    }
+    try {
+      await assertSafeExternalUrl(rawUrl);
+      const payload = await fetchReleaseEpisodes(rawUrl);
+      res.json(payload);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Не удалось загрузить список серий';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  // --- Ad-Free Video Preview (resolve + 2 MiB Range MP4 proxy + HLS proxy) ---
+  app.get('/api/preview/resolve', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!rawUrl) {
+      res.status(400).json({ error: 'Укажите ссылку на видео для предпросмотра' });
+      return;
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const info = await resolvePreviewSession(rawUrl, controller.signal);
+      res.json(info);
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      const message =
+        err instanceof Error ? err.message : 'Не удалось подготовить предпросмотр видео';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/preview/media/:token', async (req, res) => {
+    const session = getPreviewSession(req.params.token);
+    if (!session) {
+      res.status(404).json({ error: 'Сессия предпросмотра истекла' });
+      return;
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const baseHeaders: Record<string, string> = {};
+      if (session.referer) {
+        baseHeaders.Referer = session.referer;
+      }
+
+      if (session.kind === 'hls') {
+        const { response, finalUrl } = await safeFetch(session.streamUrl, {
+          signal: controller.signal,
+          timeoutMs: 14000,
+          headers: baseHeaders,
+        });
+        if (!response.ok) {
+          res.status(502).end();
+          return;
+        }
+        const manifest = await response.text();
+        const rewritten = rewriteHlsManifest(manifest, finalUrl, session.token);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(rewritten);
+        return;
+      }
+
+      // Direct MP4 preview with 2 MiB capped Range chunks (works smoothly on Cloud Run 32 MiB limit)
+      const MAX_PREVIEW_CHUNK = 2 * 1024 * 1024;
+      const incomingRange = req.headers.range;
+      let start = 0;
+      let end = MAX_PREVIEW_CHUNK - 1;
+      if (incomingRange) {
+        const match = incomingRange.match(/bytes=(\d*)-(\d*)/);
+        if (match) {
+          start = match[1] ? Number(match[1]) : 0;
+          const requestedEnd = match[2] ? Number(match[2]) : start + MAX_PREVIEW_CHUNK - 1;
+          if (!Number.isFinite(start) || start < 0) start = 0;
+          end = Number.isFinite(requestedEnd)
+            ? Math.min(requestedEnd, start + MAX_PREVIEW_CHUNK - 1)
+            : start + MAX_PREVIEW_CHUNK - 1;
+          if (end < start) end = start + MAX_PREVIEW_CHUNK - 1;
+        }
+      }
+
+      const { response } = await safeFetch(session.streamUrl, {
+        signal: controller.signal,
+        timeoutMs: 25000,
+        headers: {
+          ...baseHeaders,
+          Range: `bytes=${start}-${end}`,
+        },
+      });
+
+      if (!response.ok && response.status !== 206) {
+        await response.body?.cancel().catch(() => {});
+        res.status(response.status === 416 ? 416 : 502).end();
+        return;
+      }
+
+      res.status(response.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', response.headers.get('content-type') || 'video/mp4');
+      res.setHeader('Accept-Ranges', 'bytes');
+      const contentRange = response.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const contentLength = response.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (!response.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(
+        response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+      );
+      res.on('close', () => nodeStream.destroy());
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  app.get('/api/preview/hls/:token', async (req, res) => {
+    const session = getPreviewSession(req.params.token);
+    if (!session) {
+      res.status(404).end();
+      return;
+    }
+
+    const rawTarget = typeof req.query.u === 'string' ? req.query.u.trim() : '';
+    if (!rawTarget) {
+      res.status(400).end();
+      return;
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      await assertSafeExternalUrl(rawTarget);
+      const { response, finalUrl } = await safeFetch(rawTarget, {
+        signal: controller.signal,
+        timeoutMs: 20000,
+        headers: session.referer ? { Referer: session.referer } : undefined,
+      });
+      if (!response.ok) {
+        await response.body?.cancel().catch(() => {});
+        res.status(502).end();
+        return;
+      }
+
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      const isPlaylist =
+        contentType.includes('mpegurl') ||
+        new URL(finalUrl).pathname.toLowerCase().endsWith('.m3u8');
+
+      if (isPlaylist) {
+        const text = await response.text();
+        const rewritten = rewriteHlsManifest(text, finalUrl, session.token);
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(rewritten);
+        return;
+      }
+
+      const lenHeader = response.headers.get('content-length');
+      if (lenHeader && Number(lenHeader) > 24 * 1024 * 1024) {
+        await response.body?.cancel().catch(() => {});
+        res.status(413).end();
+        return;
+      }
+
+      res.setHeader('Content-Type', contentType || 'video/mp2t');
+      if (lenHeader) res.setHeader('Content-Length', lenHeader);
+      res.setHeader('Cache-Control', 'private, max-age=300');
+
+      if (!response.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(
+        response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+      );
+      res.on('close', () => nodeStream.destroy());
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  // --- Safe Thumbnail Proxy (avoids hotlink/referrer failures on VK/Rutube) ---
+  app.get('/api/thumbnail', async (req, res) => {
+    const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
+    if (!rawUrl) {
+      res.status(400).end();
+      return;
+    }
+
+    try {
+      await assertSafeExternalUrl(rawUrl);
+      const { response } = await safeFetch(rawUrl, { timeoutMs: 7000 });
+      if (!response.ok) {
+        res.status(404).end();
+        return;
+      }
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.startsWith('image/')) {
+        await response.body?.cancel().catch(() => {});
+        res.status(415).end();
+        return;
+      }
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.byteLength > 5 * 1024 * 1024) {
+        res.status(413).end();
+        return;
+      }
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      res.send(buffer);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  // --- Downloads Queue ---
+  app.get('/api/downloads', (_req, res) => {
+    res.json({ jobs: listDownloadJobs() });
+  });
+
+  app.post('/api/downloads', async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const url = typeof body.url === 'string' ? body.url.trim() : '';
+      if (!url) {
+        res.status(400).json({ error: 'Укажите ссылку на видео для скачивания' });
+        return;
+      }
+
+      const title = typeof body.title === 'string' ? body.title.slice(0, 180) : undefined;
+      const channel =
+        typeof body.channel === 'string' ? body.channel.slice(0, 100) : undefined;
+      const thumbnail =
+        typeof body.thumbnail === 'string' ? body.thumbnail.slice(0, 1000) : undefined;
+      const quality: VideoQuality =
+        body.quality === '480p' || body.quality === '720p' ? body.quality : 'best';
+
+      const job = await startVideoDownload({
+        url,
+        title,
+        channel,
+        thumbnail,
+        quality,
+      });
+      res.status(202).json({ job });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Не удалось начать скачивание';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.get('/api/downloads/:jobId', (req, res) => {
+    const job = getDownloadJob(req.params.jobId);
+    if (!job) {
+      res.status(404).json({ error: 'Задача загрузки не найдена' });
+      return;
+    }
+    res.json({ job });
+  });
+
+  app.delete('/api/downloads/finished', (_req, res) => {
+    const removed = clearFinishedDownloadJobs();
+    res.json({ removed });
+  });
+
+  app.delete('/api/downloads/:jobId', (req, res) => {
+    const ok = cancelDownloadJob(req.params.jobId);
+    if (!ok) {
+      res.status(404).json({ error: 'Задача загрузки не найдена' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Offline Ad-Free Video Library ---
+  app.get('/api/library', async (_req, res) => {
+    const videos = await getLibraryVideos();
+    res.json({ videos });
+  });
+
+  app.patch('/api/library/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+    const body = req.body as Record<string, unknown>;
+    const watchedSeconds =
+      typeof body.watchedSeconds === 'number' && Number.isFinite(body.watchedSeconds)
+        ? body.watchedSeconds
+        : 0;
+    const updated = await updateLibraryVideoProgress(id, watchedSeconds);
+    if (!updated) {
+      res.status(404).json({ error: 'Видео не найдено в медиатеке' });
+      return;
+    }
+    res.json({ video: updated });
+  });
+
+  app.delete('/api/library/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+
+    const deleteFromDrive =
+      req.query.deleteFromDrive === '1' || req.query.deleteFromDrive === 'true';
+    if (deleteFromDrive) {
+      const video = await getLibraryVideoById(id);
+      if (!video) {
+        res.status(404).json({ error: 'Видео не найдено' });
+        return;
+      }
+      if (video.driveFileId) {
+        const token = extractBearerToken(req.headers.authorization);
+        if (!token) {
+          res
+            .status(401)
+            .json({ error: 'Войдите через Google, чтобы удалить файл с Google Диска' });
+          return;
+        }
+        try {
+          await deleteDriveFile(video.driveFileId, token);
+        } catch (err) {
+          const message =
+            err instanceof Error ? err.message : 'Не удалось удалить файл с Google Диска';
+          res.status(502).json({ error: message });
+          return;
+        }
+      }
+    }
+
+    const deleted = await deleteLibraryVideo(id);
+    if (!deleted) {
+      res.status(404).json({ error: 'Видео не найдено' });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // --- Google Drive Offloading & Ad-Free Cloud Streaming ---
+  app.get('/api/drive/offloads', (_req, res) => {
+    res.json({ jobs: listDriveOffloadJobs() });
+  });
+
+  app.post('/api/drive/offload/:id', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      res
+        .status(401)
+        .json({ error: 'Войдите через Google, чтобы выгружать видео на Google Диск' });
+      return;
+    }
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const deleteLocalAfterUpload = body.deleteLocalAfterUpload !== false;
+
+    try {
+      const job = await startDriveOffload({
+        videoId: id,
+        accessToken: token,
+        deleteLocalAfterUpload,
+      });
+      res.status(202).json({ job });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Не удалось запустить выгрузку на Google Диск';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/drive/restore/:id', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      res
+        .status(401)
+        .json({ error: 'Войдите через Google, чтобы вернуть файл с Google Диска' });
+      return;
+    }
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+
+    try {
+      const video = await restoreLibraryVideoFromDrive({ videoId: id, accessToken: token });
+      res.json({ video });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Не удалось загрузить видео с Google Диска';
+      res.status(400).json({ error: message });
+    }
+  });
+
+  app.post('/api/drive/stream-session/:id', async (req, res) => {
+    const token = extractBearerToken(req.headers.authorization);
+    if (!token) {
+      res
+        .status(401)
+        .json({ error: 'Войдите через Google для воспроизведения с Google Диска' });
+      return;
+    }
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+
+    const video = await getLibraryVideoById(id);
+    if (!video || !video.driveFileId || !isValidDriveFileId(video.driveFileId)) {
+      res.status(404).json({ error: 'Видео на Google Диске не найдено' });
+      return;
+    }
+
+    const sessionToken = createDriveStreamSession({
+      driveFileId: video.driveFileId,
+      accessToken: token,
+      mimeType: video.mimeType || 'video/mp4',
+      fileName: video.driveFileName || `${video.title}.mp4`,
+    });
+
+    res.json({
+      streamUrl: `/api/drive/stream/${sessionToken}`,
+      downloadUrl: `/api/drive/file/${sessionToken}`,
+    });
+  });
+
+  app.post('/api/drive/revoke-sessions', (_req, res) => {
+    revokeDriveStreamSessions();
+    res.json({ ok: true });
+  });
+
+  app.get('/api/drive/stream/:sessionToken', async (req, res) => {
+    const session = getDriveStreamSession(req.params.sessionToken);
+    if (!session) {
+      res.status(401).json({ error: 'Сессия воспроизведения с Google Диска истекла' });
+      return;
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const driveRes = await fetchDriveMediaRange({
+        session,
+        rangeHeader: req.headers.range,
+        signal: controller.signal,
+      });
+
+      if (!driveRes.ok && driveRes.status !== 206) {
+        await driveRes.body?.cancel().catch(() => {});
+        res.status(driveRes.status === 401 ? 401 : driveRes.status === 416 ? 416 : 502).end();
+        return;
+      }
+
+      res.status(driveRes.status === 206 ? 206 : 200);
+      res.setHeader('Content-Type', driveRes.headers.get('content-type') || session.mimeType);
+      res.setHeader('Accept-Ranges', 'bytes');
+      const contentRange = driveRes.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const contentLength = driveRes.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (!driveRes.body) {
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(
+        driveRes.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+      );
+      res.on('close', () => nodeStream.destroy());
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  app.get('/api/drive/file/:sessionToken', async (req, res) => {
+    const session = getDriveStreamSession(req.params.sessionToken);
+    if (!session) {
+      res.status(401).json({ error: 'Сессия Google Диска истекла' });
+      return;
+    }
+
+    const controller = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) controller.abort();
+    });
+
+    try {
+      const driveRes = await fetch(
+        `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(session.driveFileId)}?alt=media`,
+        {
+          headers: { Authorization: `Bearer ${session.accessToken}` },
+          signal: controller.signal,
+        },
+      );
+      if (!driveRes.ok || !driveRes.body) {
+        await driveRes.body?.cancel().catch(() => {});
+        res.status(driveRes.status === 401 ? 401 : 502).end();
+        return;
+      }
+
+      const safeName = `${session.fileName.replace(/[^\p{L}\p{N}\s_.-]+/gu, '').trim().slice(0, 64) || 'video.mp4'}`;
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="video.mp4"; filename*=UTF-8''${encodeURIComponent(safeName)}`,
+      );
+      res.setHeader('Content-Type', 'video/mp4');
+      const contentLength = driveRes.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+
+      const nodeStream = Readable.fromWeb(
+        driveRes.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
+      );
+      res.on('close', () => nodeStream.destroy());
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) res.status(502).end();
+    }
+  });
+
+  // HTTP Range Streaming for smooth ad-free playback & seeking
+  app.get('/api/library/:id/stream', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+    const video = await getLibraryVideoById(id);
+    if (!video) {
+      res.status(404).json({ error: 'Видео не найдено' });
+      return;
+    }
+
+    try {
+      const filePath = resolveSafeVideoPath(VIDEOS_DIR, video.fileName);
+      const stat = await fsPromises.stat(filePath);
+      const fileSize = stat.size;
+      const range = req.headers.range;
+
+      // Cap every single Range chunk to 2 MiB so large MP4s (50–500 MB) stream smoothly
+      // through Cloud Run / HTTP proxies (which cap single responses at 32 MiB) with instant seeking.
+      const MAX_STREAM_CHUNK = 2 * 1024 * 1024;
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', video.mimeType || 'video/mp4');
+      res.setHeader('Cache-Control', 'private, max-age=3600');
+
+      if (range) {
+        const match = range.match(/bytes=(\d*)-(\d*)/);
+        if (!match) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+        const start = match[1] ? Number(match[1]) : 0;
+        const requestedEnd = match[2] ? Number(match[2]) : fileSize - 1;
+        const cappedEnd = Math.min(requestedEnd, start + MAX_STREAM_CHUNK - 1, fileSize - 1);
+        if (
+          !Number.isFinite(start) ||
+          !Number.isFinite(cappedEnd) ||
+          start < 0 ||
+          start >= fileSize ||
+          start > cappedEnd
+        ) {
+          res.status(416).setHeader('Content-Range', `bytes */${fileSize}`).end();
+          return;
+        }
+
+        res.status(206);
+        res.setHeader('Content-Range', `bytes ${start}-${cappedEnd}/${fileSize}`);
+        res.setHeader('Content-Length', cappedEnd - start + 1);
+        const fileStream = fs.createReadStream(filePath, { start, end: cappedEnd });
+        res.on('close', () => fileStream.destroy());
+        fileStream.pipe(res);
+      } else if (fileSize > MAX_STREAM_CHUNK) {
+        // Fallback when client omits Range header on large files: send first 2 MiB as 206
+        const end = MAX_STREAM_CHUNK - 1;
+        res.status(206);
+        res.setHeader('Content-Range', `bytes 0-${end}/${fileSize}`);
+        res.setHeader('Content-Length', end + 1);
+        const fileStream = fs.createReadStream(filePath, { start: 0, end });
+        res.on('close', () => fileStream.destroy());
+        fileStream.pipe(res);
+      } else {
+        res.status(200);
+        res.setHeader('Content-Length', fileSize);
+        const fileStream = fs.createReadStream(filePath);
+        res.on('close', () => fileStream.destroy());
+        fileStream.pipe(res);
+      }
+    } catch {
+      res.status(404).json({ error: 'Файл видео отсутствует на диске' });
+    }
+  });
+
+  // Direct MP4 file export to user's device
+  app.get('/api/library/:id/file', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidSafeId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор видео' });
+      return;
+    }
+    const video = await getLibraryVideoById(id);
+    if (!video) {
+      res.status(404).json({ error: 'Видео не найдено' });
+      return;
+    }
+    try {
+      const filePath = resolveSafeVideoPath(VIDEOS_DIR, video.fileName);
+      const safeDownloadName = `${video.title.replace(/[^\p{L}\p{N}\s_-]+/gu, '').trim().slice(0, 60) || 'video'}.mp4`;
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="video.mp4"; filename*=UTF-8''${encodeURIComponent(safeDownloadName)}`,
+      );
+      res.setHeader('Content-Type', 'video/mp4');
+      fs.createReadStream(filePath).pipe(res);
+    } catch {
+      res.status(404).json({ error: 'Файл не найден' });
+    }
+  });
+
+  // --- Token Economy & Cache Stats ---
+  app.get('/api/stats', async (_req, res) => {
+    const stats = await getTokenStats();
+    const giga = getGigaChatConfig();
+    const geminiKey = process.env.GEMINI_API_KEY;
+    res.json({
+      ...stats,
+      aiProviders: {
+        gigachatConfigured: giga.configured,
+        gigachatScope: giga.scope,
+        geminiConfigured: Boolean(geminiKey && geminiKey !== 'MY_GEMINI_API_KEY'),
+      },
+    });
+  });
+
+  app.delete('/api/cache', async (_req, res) => {
+    const cleared = await clearSearchCache();
+    res.json({ cleared });
+  });
+
+  // --- Frontend Serving (Vite dev middleware or Production dist) ---
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+    console.log(`Кадр server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

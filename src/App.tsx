@@ -1,0 +1,878 @@
+/**
+ * @license
+ * SPDX-License-Identifier: Apache-2.0
+ */
+
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { X } from 'lucide-react';
+import type {
+  DownloadJob,
+  DriveOffloadJob,
+  EconomyMode,
+  LibraryVideo,
+  SearchProgressEvent,
+  SearchResponse,
+  SearchScope,
+  TokenStats,
+  VideoQuality,
+  VideoSearchResult,
+} from './shared/types';
+import {
+  apiCancelDownload,
+  apiClearFinishedDownloads,
+  apiClearSearchCache,
+  apiCreateDriveStreamSession,
+  apiDeleteLibraryVideo,
+  apiFetchDownloads,
+  apiFetchDriveOffloads,
+  apiFetchLibrary,
+  apiFetchTokenStats,
+  apiRestoreFromDrive,
+  apiRevokeDriveSessions,
+  apiSearchVideosStream,
+  apiStartDownload,
+  apiStartDriveOffload,
+  apiUpdateWatchProgress,
+} from './lib/api';
+import {
+  getAccessToken,
+  googleSignIn,
+  initAuth,
+  logoutGoogle,
+} from './lib/googleAuth';
+import { TopBar, type ActiveTab } from './components/TopBar';
+import { SearchView } from './components/SearchView';
+import { LibraryView } from './components/LibraryView';
+import { DownloadsView } from './components/DownloadsView';
+import { TokenEconomyView } from './components/TokenEconomyView';
+import { VideoPlayerModal } from './components/VideoPlayerModal';
+import { DirectUrlModal } from './components/DirectUrlModal';
+import { EpisodePickerModal } from './components/EpisodePickerModal';
+import { VideoPreviewModal } from './components/VideoPreviewModal';
+
+interface Notice {
+  text: string;
+  tone: 'info' | 'error';
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<ActiveTab>('search');
+
+  // Search state
+  const [query, setQuery] = useState('');
+  const [scope, setScope] = useState<SearchScope>('priority');
+  const [economyMode, setEconomyMode] = useState<EconomyMode>(
+    import.meta.env.VITE_DEFAULT_SEARCH_MODE === 'gigachat' ? 'gigachat' : 'ultra',
+  );
+  const [quality, setQuality] = useState<VideoQuality>('720p');
+  const [isSearching, setIsSearching] = useState(false);
+  const [isSearchingDeeper, setIsSearchingDeeper] = useState(false);
+  const [deeperRoundNotice, setDeeperRoundNotice] = useState<string | null>(null);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [searchResponse, setSearchResponse] = useState<SearchResponse | null>(null);
+  const [searchProgress, setSearchProgress] = useState<SearchProgressEvent | null>(null);
+  const [searchProgressLog, setSearchProgressLog] = useState<SearchProgressEvent[]>([]);
+  const searchAbortRef = useRef<AbortController | null>(null);
+
+  // Persistent data state
+  const [library, setLibrary] = useState<LibraryVideo[]>([]);
+  const [isLibraryLoading, setIsLibraryLoading] = useState(true);
+  const [downloads, setDownloads] = useState<DownloadJob[]>([]);
+  const [tokenStats, setTokenStats] = useState<TokenStats | null>(null);
+
+  // Theme state ('light' | 'dark') persisted in localStorage
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    try {
+      return localStorage.getItem('kadr-theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem('kadr-theme', theme);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  // Modals & notice
+  const [playingVideo, setPlayingVideo] = useState<LibraryVideo | null>(null);
+  const [playingStreamUrls, setPlayingStreamUrls] = useState<{
+    streamUrl: string;
+    downloadUrl: string;
+  } | null>(null);
+  const [episodeModalVideo, setEpisodeModalVideo] = useState<VideoSearchResult | null>(null);
+  const [previewVideo, setPreviewVideo] = useState<VideoSearchResult | null>(null);
+  const [isDirectModalOpen, setIsDirectModalOpen] = useState(false);
+  const [notice, setNotice] = useState<Notice | null>(null);
+
+  // Google Drive Auth & Offload state (access token lives strictly in JS memory via googleAuth.ts)
+  const [googleUserEmail, setGoogleUserEmail] = useState<string | null>(null);
+  const [isGoogleSigningIn, setIsGoogleSigningIn] = useState(false);
+  const [driveOffloads, setDriveOffloads] = useState<DriveOffloadJob[]>([]);
+  const [restoringVideoId, setRestoringVideoId] = useState<string | null>(null);
+
+  const prevCompletedIdsRef = useRef<Set<string>>(new Set());
+  const prevCompletedOffloadsRef = useRef<Set<string>>(new Set());
+
+  const showNotice = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
+    setNotice({ text, tone });
+  }, []);
+
+  const refreshLibrary = useCallback(async () => {
+    try {
+      const items = await apiFetchLibrary();
+      setLibrary(items);
+    } catch {
+      // Ignore transient refresh failure
+    } finally {
+      setIsLibraryLoading(false);
+    }
+  }, []);
+
+  const refreshStats = useCallback(async () => {
+    try {
+      const stats = await apiFetchTokenStats();
+      setTokenStats(stats);
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, []);
+
+  const refreshDownloads = useCallback(async () => {
+    try {
+      const jobs = await apiFetchDownloads();
+      setDownloads(jobs);
+
+      let newlyCompleted = false;
+      for (const job of jobs) {
+        if (job.status === 'completed' && !prevCompletedIdsRef.current.has(job.id)) {
+          prevCompletedIdsRef.current.add(job.id);
+          newlyCompleted = true;
+        }
+      }
+      if (newlyCompleted) {
+        await refreshLibrary();
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, [refreshLibrary]);
+
+  const refreshDriveOffloads = useCallback(async () => {
+    try {
+      const jobs = await apiFetchDriveOffloads();
+      setDriveOffloads(jobs);
+
+      let newlyDone = false;
+      for (const job of jobs) {
+        if (job.status === 'completed' && !prevCompletedOffloadsRef.current.has(job.videoId)) {
+          prevCompletedOffloadsRef.current.add(job.videoId);
+          newlyDone = true;
+          showNotice(job.statusDetail);
+        }
+      }
+      if (newlyDone) {
+        await refreshLibrary();
+      }
+    } catch {
+      // Ignore transient refresh failure
+    }
+  }, [refreshLibrary, showNotice]);
+
+  // Initial load & Google auth listener
+  useEffect(() => {
+    void refreshLibrary();
+    void refreshDownloads();
+    void refreshDriveOffloads();
+    void refreshStats();
+
+    const unsubscribe = initAuth(
+      (user) => {
+        setGoogleUserEmail(user.email || user.displayName || 'Google аккаунт');
+      },
+      () => {
+        setGoogleUserEmail(null);
+      },
+    );
+    return unsubscribe;
+  }, [refreshLibrary, refreshDownloads, refreshDriveOffloads, refreshStats]);
+
+  // Poll downloads only when there are active jobs
+  const hasActiveDownloads = downloads.some(
+    (j) => j.status === 'queued' || j.status === 'extracting' || j.status === 'downloading',
+  );
+
+  useEffect(() => {
+    if (!hasActiveDownloads) return;
+    const timer = window.setInterval(() => {
+      void refreshDownloads();
+    }, 650);
+    return () => window.clearInterval(timer);
+  }, [hasActiveDownloads, refreshDownloads]);
+
+  // Poll Drive offloads only when there are active uploads
+  const hasActiveDriveOffloads = driveOffloads.some((j) => j.status === 'uploading');
+
+  useEffect(() => {
+    if (!hasActiveDriveOffloads) return;
+    const timer = window.setInterval(() => {
+      void refreshDriveOffloads();
+    }, 800);
+    return () => window.clearInterval(timer);
+  }, [hasActiveDriveOffloads, refreshDriveOffloads]);
+
+  // Auto-dismiss info notices
+  useEffect(() => {
+    if (!notice || notice.tone === 'error') return;
+    const timer = window.setTimeout(() => setNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const handleSearch = useCallback(
+    async (override?: {
+      query?: string;
+      economyMode?: EconomyMode;
+      forceRefresh?: boolean;
+    }) => {
+      const targetQuery = (override?.query ?? query).trim();
+      if (!targetQuery) return;
+      const targetMode = override?.economyMode ?? economyMode;
+
+      searchAbortRef.current?.abort();
+      const controller = new AbortController();
+      searchAbortRef.current = controller;
+
+      setIsSearching(true);
+      setIsSearchingDeeper(false);
+      setDeeperRoundNotice(null);
+      setSearchError(null);
+      const initialEvent: SearchProgressEvent = {
+        stage: targetMode === 'gigachat' ? 'analyzing' : 'searching',
+        step: 1,
+        totalSteps: targetMode === 'gigachat' ? 4 : 2,
+        title:
+          targetMode === 'gigachat'
+            ? 'Подключаемся к GigaChat для глубокого поиска…'
+            : targetMode === 'direct'
+              ? 'Запускаем прямой поиск по 11 площадкам…'
+              : 'Запускаем ИИ-поиск видео…',
+        detail:
+          targetMode === 'gigachat'
+            ? 'Анализируем запрос, определяем тип контента и точное название…'
+            : undefined,
+      };
+      setSearchProgress(initialEvent);
+      setSearchProgressLog([initialEvent]);
+
+      try {
+        const result = await apiSearchVideosStream(
+          {
+            query: targetQuery,
+            scope,
+            economyMode: targetMode,
+            forceRefresh: override?.forceRefresh,
+          },
+          (event) => {
+            if (controller.signal.aborted) return;
+            setSearchProgress(event);
+            setSearchProgressLog((prev) => {
+              const last = prev[prev.length - 1];
+              if (last && last.stage === event.stage && last.step === event.step) {
+                return [...prev.slice(0, -1), event];
+              }
+              return [...prev, event];
+            });
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+        setSearchResponse(result);
+        void refreshStats();
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setSearchError(
+          err instanceof Error ? err.message : 'Не удалось выполнить поиск видео',
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsSearching(false);
+        }
+      }
+    },
+    [query, scope, economyMode, refreshStats],
+  );
+
+  const handleSearchDeeper = useCallback(async () => {
+    const targetQuery = (searchResponse?.query || query).trim();
+    if (!targetQuery || isSearching || isSearchingDeeper) return;
+
+    const currentDepth = searchResponse?.searchDepth ?? 1;
+    const nextDepth = Math.min(5, currentDepth + 1);
+    const excludeUrls = (searchResponse?.results ?? []).map((item) => item.url);
+
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
+    setIsSearchingDeeper(true);
+    setDeeperRoundNotice(null);
+    setSearchError(null);
+
+    const initialEvent: SearchProgressEvent = {
+      stage: economyMode === 'gigachat' ? 'analyzing' : 'searching',
+      step: 1,
+      totalSteps: economyMode === 'gigachat' ? 4 : 3,
+      title: `Раунд ${nextDepth} · Ищем новые сайты, плейлисты Rutube и видео`,
+      detail: `Исключаем ${excludeUrls.length} уже показанных ссылок и запускаем поисковик + умный парсинг сайтов…`,
+    };
+    setSearchProgress(initialEvent);
+    setSearchProgressLog([initialEvent]);
+
+    try {
+      const deeperResult = await apiSearchVideosStream(
+        {
+          query: targetQuery,
+          scope,
+          economyMode,
+          forceRefresh: true,
+          depth: nextDepth,
+          excludeUrls,
+        },
+        (event) => {
+          if (controller.signal.aborted) return;
+          setSearchProgress(event);
+          setSearchProgressLog((prev) => {
+            const last = prev[prev.length - 1];
+            if (last && last.stage === event.stage && last.step === event.step) {
+              return [...prev.slice(0, -1), event];
+            }
+            return [...prev, event];
+          });
+        },
+        controller.signal,
+      );
+      if (controller.signal.aborted) return;
+
+      const currentExistingKeys = new Set(
+        (searchResponse?.results ?? []).map((r) =>
+          r.url.trim().toLowerCase().replace(/\/+$/, ''),
+        ),
+      );
+      const uniqueIncoming: VideoSearchResult[] = [];
+      for (const r of deeperResult.results) {
+        const key = r.url.trim().toLowerCase().replace(/\/+$/, '');
+        if (currentExistingKeys.has(key)) continue;
+        currentExistingKeys.add(key);
+        uniqueIncoming.push(r);
+      }
+      const addedCount = uniqueIncoming.length;
+
+      setSearchResponse((prev) => {
+        if (!prev) {
+          return { ...deeperResult, searchDepth: nextDepth };
+        }
+        const existingKeys = new Set(
+          prev.results.map((r) => r.url.trim().toLowerCase().replace(/\/+$/, '')),
+        );
+        const freshUnique = deeperResult.results.filter((r) => {
+          const key = r.url.trim().toLowerCase().replace(/\/+$/, '');
+          if (existingKeys.has(key)) return false;
+          existingKeys.add(key);
+          return true;
+        });
+
+        const mergedSources = Array.from(
+          new Set([...(prev.sourcesUsed ?? []), ...(deeperResult.sourcesUsed ?? [])]),
+        );
+
+        return {
+          ...prev,
+          searchDepth: nextDepth,
+          results: [...freshUnique, ...prev.results],
+          sourcesUsed: mergedSources.length > 0 ? mergedSources : prev.sourcesUsed,
+          suggestedTitles: deeperResult.suggestedTitles ?? prev.suggestedTitles,
+          deepAnalysis: deeperResult.deepAnalysis
+            ? {
+                ...deeperResult.deepAnalysis,
+                candidatesChecked:
+                  (prev.deepAnalysis?.candidatesChecked ?? 0) +
+                  deeperResult.deepAnalysis.candidatesChecked,
+                keptCount: freshUnique.length + prev.results.length,
+                filteredOutCount:
+                  (prev.deepAnalysis?.filteredOutCount ?? 0) +
+                  deeperResult.deepAnalysis.filteredOutCount,
+              }
+            : prev.deepAnalysis,
+          usage: {
+            ...deeperResult.usage,
+            promptTokens: prev.usage.promptTokens + deeperResult.usage.promptTokens,
+            outputTokens: prev.usage.outputTokens + deeperResult.usage.outputTokens,
+            totalTokens: prev.usage.totalTokens + deeperResult.usage.totalTokens,
+            cached: false,
+            estimatedTokensSaved:
+              prev.usage.estimatedTokensSaved + deeperResult.usage.estimatedTokensSaved,
+          },
+          searchedAt: deeperResult.searchedAt,
+        };
+      });
+
+      setDeeperRoundNotice(
+        addedCount > 0
+          ? `Раунд ${nextDepth}: найдено +${addedCount} новых вариантов (добавлены в начало списка)`
+          : `Раунд ${nextDepth}: новых уникальных сайтов или видео сверх показанных не нашлось`,
+      );
+      void refreshStats();
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setSearchError(
+        err instanceof Error ? err.message : 'Не удалось выполнить углублённый поиск',
+      );
+    } finally {
+      if (!controller.signal.aborted) {
+        setIsSearchingDeeper(false);
+      }
+    }
+  }, [searchResponse, query, isSearching, isSearchingDeeper, scope, economyMode, refreshStats]);
+
+  const handleDownloadSearchResult = useCallback(
+    async (video: VideoSearchResult) => {
+      try {
+        const job = await apiStartDownload({
+          url: video.url,
+          title: video.title,
+          channel: video.channel,
+          thumbnail: video.thumbnail,
+          quality,
+        });
+        setDownloads((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+        showNotice(`Загрузка «${video.title}» добавлена в очередь`);
+      } catch (err) {
+        showNotice(
+          err instanceof Error ? err.message : 'Не удалось запустить загрузку',
+          'error',
+        );
+      }
+    },
+    [quality, showNotice],
+  );
+
+  const handleDirectDownload = useCallback(
+    async (params: { url: string; title?: string; quality: VideoQuality }) => {
+      const job = await apiStartDownload(params);
+      setDownloads((prev) => [job, ...prev.filter((j) => j.id !== job.id)]);
+      setActiveTab('downloads');
+      showNotice('Загрузка по ссылке запущена (0 токенов)');
+    },
+    [showNotice],
+  );
+
+  const handleCancelDownload = useCallback(
+    async (jobId: string) => {
+      try {
+        await apiCancelDownload(jobId);
+        await refreshDownloads();
+      } catch (err) {
+        showNotice(
+          err instanceof Error ? err.message : 'Не удалось отменить загрузку',
+          'error',
+        );
+      }
+    },
+    [refreshDownloads, showNotice],
+  );
+
+  const handleRetryDownload = useCallback(
+    async (job: DownloadJob) => {
+      try {
+        const nextJob = await apiStartDownload({
+          url: job.url,
+          title: job.title,
+          channel: job.channel,
+          thumbnail: job.thumbnail,
+          quality: job.quality,
+        });
+        setDownloads((prev) => [nextJob, ...prev.filter((j) => j.id !== job.id)]);
+      } catch (err) {
+        showNotice(
+          err instanceof Error ? err.message : 'Не удалось повторить загрузку',
+          'error',
+        );
+      }
+    },
+    [showNotice],
+  );
+
+  const handleClearFinishedDownloads = useCallback(async () => {
+    await apiClearFinishedDownloads();
+    await refreshDownloads();
+  }, [refreshDownloads]);
+
+  const handleSearchByTitle = useCallback(
+    (title: string) => {
+      const clean = title.trim();
+      if (!clean) return;
+      setQuery(clean);
+      setActiveTab('search');
+      void handleSearch({ query: clean, economyMode: 'direct' });
+    },
+    [handleSearch],
+  );
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setIsGoogleSigningIn(true);
+    try {
+      const result = await googleSignIn();
+      setGoogleUserEmail(result.user.email || result.user.displayName || 'Google аккаунт');
+      showNotice('Google Диск подключён — теперь можно выгружать видео для экономии места');
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Не удалось войти через Google';
+      if (!message.includes('popup-closed-by-user')) {
+        showNotice(message, 'error');
+      }
+    } finally {
+      setIsGoogleSigningIn(false);
+    }
+  }, [showNotice]);
+
+  const handleGoogleLogout = useCallback(async () => {
+    await logoutGoogle();
+    await apiRevokeDriveSessions();
+    setGoogleUserEmail(null);
+    showNotice('Google Диск отключён');
+  }, [showNotice]);
+
+  const handleWatchLibraryVideo = useCallback(
+    async (video: LibraryVideo) => {
+      if (video.storageLocation === 'drive') {
+        const token = await getAccessToken();
+        if (!token) {
+          showNotice(
+            'Войдите через Google, чтобы смотреть видео с вашего Google Диска',
+            'error',
+          );
+          return;
+        }
+        try {
+          const urls = await apiCreateDriveStreamSession({
+            videoId: video.id,
+            accessToken: token,
+          });
+          setPlayingStreamUrls(urls);
+          setPlayingVideo(video);
+        } catch (err) {
+          showNotice(
+            err instanceof Error
+              ? err.message
+              : 'Не удалось открыть видео с Google Диска',
+            'error',
+          );
+        }
+        return;
+      }
+
+      setPlayingStreamUrls(null);
+      setPlayingVideo(video);
+    },
+    [showNotice],
+  );
+
+  const handleOffloadToDrive = useCallback(
+    async (videoId: string, deleteLocalAfterUpload: boolean) => {
+      const token = await getAccessToken();
+      if (!token) {
+        showNotice('Войдите через Google, чтобы выгрузить видео на Google Диск', 'error');
+        return;
+      }
+      try {
+        prevCompletedOffloadsRef.current.delete(videoId);
+        const job = await apiStartDriveOffload({
+          videoId,
+          accessToken: token,
+          deleteLocalAfterUpload,
+        });
+        setDriveOffloads((prev) => [job, ...prev.filter((j) => j.videoId !== videoId)]);
+        showNotice('Выгрузка видео на Google Диск началась…');
+      } catch (err) {
+        showNotice(
+          err instanceof Error
+            ? err.message
+            : 'Не удалось запустить выгрузку на Google Диск',
+          'error',
+        );
+      }
+    },
+    [showNotice],
+  );
+
+  const handleRestoreFromDrive = useCallback(
+    async (videoId: string) => {
+      const token = await getAccessToken();
+      if (!token) {
+        showNotice('Войдите через Google, чтобы вернуть видео на сервер', 'error');
+        return;
+      }
+      setRestoringVideoId(videoId);
+      try {
+        await apiRestoreFromDrive({ videoId, accessToken: token });
+        await refreshLibrary();
+        showNotice('Видео возвращено на сервер');
+      } catch (err) {
+        showNotice(
+          err instanceof Error
+            ? err.message
+            : 'Не удалось вернуть видео с Google Диска',
+          'error',
+        );
+      } finally {
+        setRestoringVideoId(null);
+      }
+    },
+    [refreshLibrary, showNotice],
+  );
+
+  const handleDeleteLibraryVideo = useCallback(
+    async (videoId: string, deleteFromDrive = false) => {
+      try {
+        const token = deleteFromDrive ? await getAccessToken() : null;
+        if (deleteFromDrive && !token) {
+          showNotice(
+            'Войдите через Google, чтобы удалить файл с Google Диска',
+            'error',
+          );
+          return;
+        }
+        await apiDeleteLibraryVideo(videoId, {
+          deleteFromDrive,
+          accessToken: token,
+        });
+        setLibrary((prev) => prev.filter((v) => v.id !== videoId));
+        if (playingVideo?.id === videoId) {
+          setPlayingVideo(null);
+          setPlayingStreamUrls(null);
+        }
+        showNotice(
+          deleteFromDrive
+            ? 'Видео удалено из медиатеки и с Google Диска'
+            : 'Видео удалено из медиатеки',
+        );
+      } catch (err) {
+        showNotice(
+          err instanceof Error ? err.message : 'Не удалось удалить видео',
+          'error',
+        );
+      }
+    },
+    [playingVideo, showNotice],
+  );
+
+  const handleSaveWatchProgress = useCallback(
+    (videoId: string, seconds: number) => {
+      setLibrary((prev) =>
+        prev.map((item) =>
+          item.id === videoId
+            ? { ...item, watchedSeconds: Math.floor(seconds) }
+            : item,
+        ),
+      );
+      void apiUpdateWatchProgress(videoId, seconds);
+    },
+    [],
+  );
+
+  const handleClearCache = useCallback(async () => {
+    const cleared = await apiClearSearchCache();
+    await refreshStats();
+    showNotice(`Кэш поиска очищен (${cleared})`);
+  }, [refreshStats, showNotice]);
+
+  const activeDownloadsCount = downloads.filter(
+    (j) => j.status === 'queued' || j.status === 'extracting' || j.status === 'downloading',
+  ).length;
+
+  return (
+    <div className="flex min-h-screen flex-col bg-[#F8F9FB] text-slate-900 transition-colors duration-200 dark:bg-[#0B0F17] dark:text-slate-100">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={setActiveTab}
+        libraryCount={library.length}
+        activeDownloadsCount={activeDownloadsCount}
+        onOpenDirectUrl={() => setIsDirectModalOpen(true)}
+        theme={theme}
+        onToggleTheme={handleToggleTheme}
+      />
+
+      {notice && (
+        <div className="mx-auto mt-4 w-full max-w-[1200px] px-4 sm:px-6">
+          <div
+            role="status"
+            className={`flex items-center justify-between gap-3 rounded-xl border px-4 py-2.5 text-sm font-medium ${
+              notice.tone === 'error'
+                ? 'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-900/60 dark:bg-rose-950/60 dark:text-rose-200'
+                : 'border-slate-200 bg-white text-slate-800 dark:border-slate-800 dark:bg-[#111827] dark:text-slate-100'
+            }`}
+          >
+            <span>{notice.text}</span>
+            <button
+              type="button"
+              onClick={() => setNotice(null)}
+              aria-label="Скрыть уведомление"
+              className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      <main className="mx-auto w-full max-w-[1200px] flex-1 px-4 py-8 sm:px-6 sm:py-10">
+        {activeTab === 'search' && (
+          <SearchView
+            query={query}
+            onQueryChange={setQuery}
+            scope={scope}
+            onScopeChange={setScope}
+            economyMode={economyMode}
+            onEconomyModeChange={setEconomyMode}
+            quality={quality}
+            onQualityChange={setQuality}
+            isSearching={isSearching}
+            isSearchingDeeper={isSearchingDeeper}
+            deeperRoundNotice={deeperRoundNotice}
+            searchProgress={searchProgress}
+            searchProgressLog={searchProgressLog}
+            searchError={searchError}
+            searchResponse={searchResponse}
+            onSearch={handleSearch}
+            onSearchDeeper={() => void handleSearchDeeper()}
+            library={library}
+            downloads={downloads}
+            onDownloadVideo={handleDownloadSearchResult}
+            onOpenEpisodes={setEpisodeModalVideo}
+            onPreviewVideo={setPreviewVideo}
+            onWatchVideo={(v) => void handleWatchLibraryVideo(v)}
+            onOpenDirectUrl={() => setIsDirectModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'library' && (
+          <LibraryView
+            videos={library}
+            isLoading={isLibraryLoading}
+            googleUserEmail={googleUserEmail}
+            isGoogleSigningIn={isGoogleSigningIn}
+            driveOffloads={driveOffloads}
+            restoringVideoId={restoringVideoId}
+            onGoogleSignIn={() => void handleGoogleSignIn()}
+            onGoogleLogout={() => void handleGoogleLogout()}
+            onOffloadToDrive={(id, removeLocal) => void handleOffloadToDrive(id, removeLocal)}
+            onRestoreFromDrive={(id) => void handleRestoreFromDrive(id)}
+            onWatch={(v) => void handleWatchLibraryVideo(v)}
+            onDelete={(id, removeDrive) => void handleDeleteLibraryVideo(id, removeDrive)}
+            onGoToSearch={() => setActiveTab('search')}
+            onOpenDirectUrl={() => setIsDirectModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'downloads' && (
+          <DownloadsView
+            jobs={downloads}
+            library={library}
+            onCancel={handleCancelDownload}
+            onDelete={handleCancelDownload}
+            onRetry={handleRetryDownload}
+            onSearchByTitle={handleSearchByTitle}
+            onClearFinished={handleClearFinishedDownloads}
+            onWatch={(v) => void handleWatchLibraryVideo(v)}
+            onOpenDirectUrl={() => setIsDirectModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'tokens' && (
+          <TokenEconomyView
+            stats={tokenStats}
+            economyMode={economyMode}
+            onEconomyModeChange={setEconomyMode}
+            onClearCache={handleClearCache}
+          />
+        )}
+      </main>
+
+      <footer className="border-t border-slate-200/80 bg-white py-5 dark:border-slate-800/90 dark:bg-[#0F1521]">
+        <div className="mx-auto flex max-w-[1200px] flex-wrap items-center justify-between gap-3 px-4 text-xs text-slate-500 sm:px-6 dark:text-slate-400">
+          <span>Кадр · Поиск и локальный просмотр видео без рекламы</span>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={() => setActiveTab('tokens')}
+              className="hover:text-slate-900 dark:hover:text-slate-100"
+            >
+              Экономия токенов
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveTab('library')}
+              className="hover:text-slate-900 dark:hover:text-slate-100"
+            >
+              Медиатека ({library.length})
+            </button>
+          </div>
+        </div>
+      </footer>
+
+      <VideoPlayerModal
+        video={playingVideo}
+        customStreamUrl={playingStreamUrls?.streamUrl}
+        customDownloadUrl={playingStreamUrls?.downloadUrl}
+        onClose={() => {
+          setPlayingVideo(null);
+          setPlayingStreamUrls(null);
+        }}
+        onSaveProgress={handleSaveWatchProgress}
+      />
+
+      <EpisodePickerModal
+        video={episodeModalVideo}
+        quality={quality}
+        onQualityChange={setQuality}
+        library={library}
+        downloads={downloads}
+        onClose={() => setEpisodeModalVideo(null)}
+        onDownloadEpisode={handleDownloadSearchResult}
+        onPreviewEpisode={(epVideo) => setPreviewVideo(epVideo)}
+        onWatchVideo={(v) => void handleWatchLibraryVideo(v)}
+      />
+
+      <VideoPreviewModal
+        video={previewVideo}
+        quality={quality}
+        library={library}
+        downloads={downloads}
+        onClose={() => setPreviewVideo(null)}
+        onDownload={handleDownloadSearchResult}
+        onWatchLibraryVideo={(v) => void handleWatchLibraryVideo(v)}
+        onOpenEpisodes={setEpisodeModalVideo}
+      />
+
+      <DirectUrlModal
+        isOpen={isDirectModalOpen}
+        defaultQuality={quality}
+        onClose={() => setIsDirectModalOpen(false)}
+        onSubmit={handleDirectDownload}
+      />
+    </div>
+  );
+}

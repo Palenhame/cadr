@@ -1,0 +1,272 @@
+import type {
+  DownloadJob,
+  EconomyMode,
+  EpisodesResponse,
+  LibraryVideo,
+  PreviewInfo,
+  SearchProgressEvent,
+  SearchResponse,
+  SearchScope,
+  TokenStats,
+  VideoQuality,
+} from '../shared/types';
+
+async function handleJson<T>(res: Response): Promise<T> {
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T;
+  if (!res.ok) {
+    throw new Error(data.error || `Ошибка сервера (${res.status})`);
+  }
+  return data;
+}
+
+export async function apiSearchVideos(params: {
+  query: string;
+  scope: SearchScope;
+  economyMode: EconomyMode;
+  forceRefresh?: boolean;
+  depth?: number;
+  excludeUrls?: string[];
+}): Promise<SearchResponse> {
+  const res = await fetch('/api/search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  return handleJson<SearchResponse>(res);
+}
+
+type SearchStreamFrame =
+  | { type: 'progress'; event: SearchProgressEvent }
+  | { type: 'result'; data: SearchResponse }
+  | { type: 'error'; error: string };
+
+export async function apiSearchVideosStream(
+  params: {
+    query: string;
+    scope: SearchScope;
+    economyMode: EconomyMode;
+    forceRefresh?: boolean;
+    depth?: number;
+    excludeUrls?: string[];
+  },
+  onProgress?: (event: SearchProgressEvent) => void,
+  signal?: AbortSignal,
+): Promise<SearchResponse> {
+  const res = await fetch('/api/search/stream', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/x-ndjson, application/json',
+    },
+    body: JSON.stringify(params),
+    signal,
+  });
+
+  if (!res.ok) {
+    return handleJson<SearchResponse>(res);
+  }
+
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (!res.body || contentType.includes('application/json')) {
+    return handleJson<SearchResponse>(res);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let finalResult: SearchResponse | null = null;
+
+  const processLine = (line: string) => {
+    const trimmed = line.trim();
+    if (!trimmed) return;
+    let frame: SearchStreamFrame;
+    try {
+      frame = JSON.parse(trimmed) as SearchStreamFrame;
+    } catch {
+      return;
+    }
+    if (frame.type === 'progress' && frame.event) {
+      onProgress?.(frame.event);
+    } else if (frame.type === 'result' && frame.data) {
+      finalResult = frame.data;
+    } else if (frame.type === 'error') {
+      throw new Error(frame.error || 'Не удалось выполнить поиск видео');
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newlineIndex = buffer.indexOf('\n');
+    while (newlineIndex !== -1) {
+      const line = buffer.slice(0, newlineIndex);
+      buffer = buffer.slice(newlineIndex + 1);
+      processLine(line);
+      newlineIndex = buffer.indexOf('\n');
+    }
+  }
+
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    processLine(buffer);
+  }
+
+  if (!finalResult) {
+    throw new Error('Сервер завершил поиск без результата. Попробуйте повторить запрос.');
+  }
+
+  return finalResult;
+}
+
+export async function apiFetchEpisodes(url: string): Promise<EpisodesResponse> {
+  const res = await fetch(`/api/episodes?url=${encodeURIComponent(url)}`);
+  return handleJson<EpisodesResponse>(res);
+}
+
+export async function apiResolvePreview(
+  url: string,
+  signal?: AbortSignal,
+): Promise<PreviewInfo> {
+  const res = await fetch(`/api/preview/resolve?url=${encodeURIComponent(url)}`, {
+    signal,
+  });
+  return handleJson<PreviewInfo>(res);
+}
+
+export async function apiFetchDownloads(): Promise<DownloadJob[]> {
+  const res = await fetch('/api/downloads');
+  const data = await handleJson<{ jobs: DownloadJob[] }>(res);
+  return data.jobs;
+}
+
+export async function apiStartDownload(params: {
+  url: string;
+  title?: string;
+  channel?: string;
+  thumbnail?: string;
+  quality?: VideoQuality;
+}): Promise<DownloadJob> {
+  const res = await fetch('/api/downloads', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+  const data = await handleJson<{ job: DownloadJob }>(res);
+  return data.job;
+}
+
+export async function apiCancelDownload(jobId: string): Promise<void> {
+  const res = await fetch(`/api/downloads/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  });
+  await handleJson<{ ok: boolean }>(res);
+}
+
+export async function apiClearFinishedDownloads(): Promise<number> {
+  const res = await fetch('/api/downloads/finished', { method: 'DELETE' });
+  const data = await handleJson<{ removed: number }>(res);
+  return data.removed;
+}
+
+export async function apiFetchLibrary(): Promise<LibraryVideo[]> {
+  const res = await fetch('/api/library');
+  const data = await handleJson<{ videos: LibraryVideo[] }>(res);
+  return data.videos;
+}
+
+export async function apiUpdateWatchProgress(
+  videoId: string,
+  watchedSeconds: number,
+): Promise<void> {
+  await fetch(`/api/library/${encodeURIComponent(videoId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ watchedSeconds }),
+  });
+}
+
+export async function apiDeleteLibraryVideo(
+  videoId: string,
+  options?: { deleteFromDrive?: boolean; accessToken?: string | null },
+): Promise<void> {
+  const qs = options?.deleteFromDrive ? '?deleteFromDrive=1' : '';
+  const headers: Record<string, string> = {};
+  if (options?.accessToken) {
+    headers.Authorization = `Bearer ${options.accessToken}`;
+  }
+  const res = await fetch(`/api/library/${encodeURIComponent(videoId)}${qs}`, {
+    method: 'DELETE',
+    headers,
+  });
+  await handleJson<{ ok: boolean }>(res);
+}
+
+export async function apiFetchDriveOffloads(): Promise<
+  import('../shared/types').DriveOffloadJob[]
+> {
+  const res = await fetch('/api/drive/offloads');
+  const data = await handleJson<{ jobs: import('../shared/types').DriveOffloadJob[] }>(res);
+  return data.jobs;
+}
+
+export async function apiStartDriveOffload(params: {
+  videoId: string;
+  accessToken: string;
+  deleteLocalAfterUpload: boolean;
+}): Promise<import('../shared/types').DriveOffloadJob> {
+  const res = await fetch(`/api/drive/offload/${encodeURIComponent(params.videoId)}`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${params.accessToken}`,
+    },
+    body: JSON.stringify({
+      deleteLocalAfterUpload: params.deleteLocalAfterUpload,
+    }),
+  });
+  const data = await handleJson<{ job: import('../shared/types').DriveOffloadJob }>(res);
+  return data.job;
+}
+
+export async function apiRestoreFromDrive(params: {
+  videoId: string;
+  accessToken: string;
+}): Promise<LibraryVideo> {
+  const res = await fetch(`/api/drive/restore/${encodeURIComponent(params.videoId)}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+    },
+  });
+  const data = await handleJson<{ video: LibraryVideo }>(res);
+  return data.video;
+}
+
+export async function apiCreateDriveStreamSession(params: {
+  videoId: string;
+  accessToken: string;
+}): Promise<{ streamUrl: string; downloadUrl: string }> {
+  const res = await fetch(`/api/drive/stream-session/${encodeURIComponent(params.videoId)}`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${params.accessToken}`,
+    },
+  });
+  return handleJson<{ streamUrl: string; downloadUrl: string }>(res);
+}
+
+export async function apiRevokeDriveSessions(): Promise<void> {
+  await fetch('/api/drive/revoke-sessions', { method: 'POST' }).catch(() => {});
+}
+
+export async function apiFetchTokenStats(): Promise<TokenStats> {
+  const res = await fetch('/api/stats');
+  return handleJson<TokenStats>(res);
+}
+
+export async function apiClearSearchCache(): Promise<number> {
+  const res = await fetch('/api/cache', { method: 'DELETE' });
+  const data = await handleJson<{ cleared: number }>(res);
+  return data.cleared;
+}

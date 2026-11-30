@@ -1,0 +1,6 @@
+{
+  "name": "Кадр",
+  "description": "Поиск видео через нейросеть с экономией токенов (приоритет VK Видео и Rutube) и скачивание для просмотра без рекламы.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

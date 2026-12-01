@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Cloud,
   CloudDownload,
@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   HardDrive,
+  Heart,
   Link2,
   Loader2,
   LogOut,
@@ -14,21 +15,48 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import type { DriveOffloadJob, LibraryVideo } from '../shared/types';
+import type {
+  DownloadJob,
+  DriveOffloadJob,
+  FavoriteItem,
+  FavoriteUpsertPayload,
+  LibraryVideo,
+  VideoQuality,
+  VideoSearchResult,
+  WatchHistoryItem,
+} from '../shared/types';
 import {
   formatBytes,
   formatSpeed,
-  isAnimePlatform,
   isSafeHttpUrl,
   MAX_TOTAL_MEDIA_BYTES,
   platformLabel,
 } from '../shared/videoUtils';
+import { favoriteFromWatchHistory, isUrlFavorited } from '../shared/favorites';
+import { normalizeWatchUrlKey } from '../shared/watchHistory';
 import { platformAccentClass } from '../lib/covers';
+import { ContinueWatchingCard } from './ContinueWatchingCard';
+import { FavoriteCard } from './FavoriteCard';
 import { GoogleSignInButton } from './GoogleSignInButton';
 import { VideoThumbnail } from './VideoThumbnail';
 
+export type LibraryFilter =
+  | 'all'
+  | 'favorites'
+  | 'continue'
+  | 'series'
+  | 'movies'
+  | 'downloaded'
+  | 'drive';
+
 interface LibraryViewProps {
   videos: LibraryVideo[];
+  watchHistory: WatchHistoryItem[];
+  favorites: FavoriteItem[];
+  downloads: DownloadJob[];
+  quality: VideoQuality;
+  initialFilter?: LibraryFilter;
+  loadingNextWatchId: string | null;
   isLoading: boolean;
   googleUserEmail: string | null;
   isGoogleSigningIn: boolean;
@@ -39,24 +67,37 @@ interface LibraryViewProps {
   onOffloadToDrive: (videoId: string, deleteLocalAfterUpload: boolean) => void;
   onRestoreFromDrive: (videoId: string) => void;
   onWatch: (video: LibraryVideo) => void;
+  onPreviewVideo: (video: VideoSearchResult) => void;
+  onDownloadVideo: (video: VideoSearchResult) => void;
+  onOpenEpisodes: (video: VideoSearchResult) => void;
   onDelete: (videoId: string, deleteFromDrive: boolean) => void;
+  onResumeWatch: (item: WatchHistoryItem) => void;
+  onWatchNextEpisode: (item: WatchHistoryItem) => void;
+  onOpenWatchEpisodes: (item: WatchHistoryItem) => void;
+  onRemoveWatchHistory: (id: string) => void;
+  onToggleFavorite: (payload: FavoriteUpsertPayload) => void;
   onGoToSearch: () => void;
   onOpenDirectUrl: () => void;
 }
 
-type LibraryFilter = 'all' | 'vk' | 'rutube' | 'anime' | 'drive' | 'web';
-
 const FILTER_OPTIONS: Array<{ id: LibraryFilter; label: string }> = [
   { id: 'all', label: 'Все' },
-  { id: 'vk', label: 'VK Видео' },
-  { id: 'rutube', label: 'Rutube' },
-  { id: 'anime', label: 'Аниме' },
+  { id: 'favorites', label: 'Избранное' },
+  { id: 'continue', label: 'Продолжить' },
+  { id: 'series', label: 'Сериалы' },
+  { id: 'movies', label: 'Фильмы' },
+  { id: 'downloaded', label: 'Скачанные' },
   { id: 'drive', label: 'Google Диск' },
-  { id: 'web', label: 'Сеть' },
 ];
 
 export function LibraryView({
   videos,
+  watchHistory,
+  favorites,
+  downloads,
+  quality,
+  initialFilter = 'all',
+  loadingNextWatchId,
   isLoading,
   googleUserEmail,
   isGoogleSigningIn,
@@ -67,16 +108,28 @@ export function LibraryView({
   onOffloadToDrive,
   onRestoreFromDrive,
   onWatch,
+  onPreviewVideo,
+  onDownloadVideo,
+  onOpenEpisodes,
   onDelete,
+  onResumeWatch,
+  onWatchNextEpisode,
+  onOpenWatchEpisodes,
+  onRemoveWatchHistory,
+  onToggleFavorite,
   onGoToSearch,
   onOpenDirectUrl,
 }: LibraryViewProps) {
-  const [filterPlatform, setFilterPlatform] = useState<LibraryFilter>('all');
+  const [filterTab, setFilterTab] = useState<LibraryFilter>(initialFilter);
   const [filterText, setFilterText] = useState('');
   const [offloadModalVideo, setOffloadModalVideo] = useState<LibraryVideo | null>(null);
   const [deleteLocalChecked, setDeleteLocalChecked] = useState(true);
   const [deleteModalVideo, setDeleteModalVideo] = useState<LibraryVideo | null>(null);
   const [deleteFromDriveChecked, setDeleteFromDriveChecked] = useState(false);
+
+  useEffect(() => {
+    setFilterTab(initialFilter);
+  }, [initialFilter]);
 
   const serverUsedBytes = useMemo(
     () =>
@@ -103,26 +156,55 @@ export function LibraryView({
     return map;
   }, [driveOffloads]);
 
+  const filteredFavorites = useMemo(() => {
+    if (
+      filterTab === 'continue' ||
+      filterTab === 'downloaded' ||
+      filterTab === 'drive'
+    ) {
+      return [];
+    }
+    const needle = filterText.trim().toLowerCase();
+    return favorites.filter((item) => {
+      const isSeries = Boolean(item.hasEpisodes || (item.episodesCount && item.episodesCount > 1));
+      if (filterTab === 'series' && !isSeries) return false;
+      if (filterTab === 'movies' && isSeries) return false;
+      if (!needle) return true;
+      return (
+        item.title.toLowerCase().includes(needle) ||
+        item.channel.toLowerCase().includes(needle)
+      );
+    });
+  }, [favorites, filterTab, filterText]);
+
+  const filteredWatchHistory = useMemo(() => {
+    if (filterTab === 'favorites' || filterTab === 'downloaded' || filterTab === 'drive') return [];
+    const needle = filterText.trim().toLowerCase();
+    return watchHistory.filter((item) => {
+      if (filterTab === 'series' && item.kind !== 'series') return false;
+      if (filterTab === 'movies' && item.kind !== 'movie') return false;
+      if (!needle) return true;
+      return (
+        item.title.toLowerCase().includes(needle) ||
+        item.activeTitle.toLowerCase().includes(needle) ||
+        item.channel.toLowerCase().includes(needle)
+      );
+    });
+  }, [watchHistory, filterTab, filterText]);
+
   const filteredVideos = useMemo(() => {
+    if (
+      filterTab === 'favorites' ||
+      filterTab === 'continue' ||
+      filterTab === 'series' ||
+      filterTab === 'movies'
+    ) {
+      return [];
+    }
     const needle = filterText.trim().toLowerCase();
     return videos.filter((video) => {
-      if (filterPlatform === 'drive') {
+      if (filterTab === 'drive') {
         if (video.storageLocation !== 'drive' && video.storageLocation !== 'both') return false;
-      } else if (filterPlatform === 'anime') {
-        if (!isAnimePlatform(video.platform)) return false;
-      } else if (filterPlatform === 'web') {
-        if (
-          video.platform !== 'web' &&
-          video.platform !== 'youtube' &&
-          video.platform !== 'dailymotion' &&
-          video.platform !== 'peertube' &&
-          video.platform !== 'mailru' &&
-          video.platform !== 'archive'
-        ) {
-          return false;
-        }
-      } else if (filterPlatform !== 'all' && video.platform !== filterPlatform) {
-        return false;
       }
       if (!needle) return true;
       return (
@@ -130,7 +212,23 @@ export function LibraryView({
         video.channel.toLowerCase().includes(needle)
       );
     });
-  }, [videos, filterPlatform, filterText]);
+  }, [videos, filterTab, filterText]);
+
+  const hasAnyMedia = watchHistory.length > 0 || favorites.length > 0 || videos.length > 0;
+  const hasFilteredResults =
+    filteredFavorites.length > 0 || filteredWatchHistory.length > 0 || filteredVideos.length > 0;
+
+  const findInLibrary = (url: string) =>
+    videos.find((v) => normalizeWatchUrlKey(v.sourceUrl) === normalizeWatchUrlKey(url));
+
+  const findActiveJob = (url: string) =>
+    downloads.find(
+      (job) =>
+        normalizeWatchUrlKey(job.url) === normalizeWatchUrlKey(url) &&
+        (job.status === 'queued' ||
+          job.status === 'extracting' ||
+          job.status === 'downloading'),
+    );
 
   const openOffloadConfirmation = (video: LibraryVideo) => {
     if (!googleUserEmail) {
@@ -151,11 +249,25 @@ export function LibraryView({
       <div className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 sm:flex-row sm:items-end dark:border-slate-800">
         <div className="space-y-2">
           <h1 className="text-2xl font-bold tracking-tight text-slate-950 sm:text-3xl dark:text-white">
-            Медиатека без рекламы
+            Медиатека
           </h1>
           <div className="space-y-1.5">
             <p className="text-sm text-slate-500 dark:text-slate-400">
-              <span className="font-mono tabular-nums">{videos.length}</span> видео
+              <span className="font-mono font-medium text-slate-700 tabular-nums dark:text-slate-200">
+                {favorites.length}
+              </span>{' '}
+              в избранном
+              <span className="mx-1.5" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-mono font-medium text-slate-700 tabular-nums dark:text-slate-200">
+                {watchHistory.length}
+              </span>{' '}
+              в просмотре
+              <span className="mx-1.5" aria-hidden="true">
+                ·
+              </span>
+              <span className="font-mono tabular-nums">{videos.length}</span> скачано
               <span className="mx-1.5" aria-hidden="true">
                 ·
               </span>
@@ -177,27 +289,29 @@ export function LibraryView({
                 </>
               )}
             </p>
-            <div className="flex max-w-xs items-center gap-2.5">
-              <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-800">
-                <div
-                  className={`h-full rounded-full transition-all duration-300 ${
-                    quotaPercent >= 90
-                      ? 'bg-rose-500'
-                      : quotaPercent >= 70
-                        ? 'bg-amber-500'
-                        : 'bg-[#2563EB] dark:bg-blue-500'
-                  }`}
-                  style={{ width: `${Math.max(serverUsedBytes > 0 ? 2 : 0, quotaPercent)}%` }}
-                />
+            {videos.length > 0 && (
+              <div className="flex max-w-xs items-center gap-2.5">
+                <div className="h-1.5 flex-1 overflow-hidden rounded-full bg-slate-200/80 dark:bg-slate-800">
+                  <div
+                    className={`h-full rounded-full transition-all duration-300 ${
+                      quotaPercent >= 90
+                        ? 'bg-rose-500'
+                        : quotaPercent >= 70
+                          ? 'bg-amber-500'
+                          : 'bg-[#2563EB] dark:bg-blue-500'
+                    }`}
+                    style={{ width: `${Math.max(serverUsedBytes > 0 ? 2 : 0, quotaPercent)}%` }}
+                  />
+                </div>
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums dark:text-slate-500">
+                  {quotaPercent}%
+                </span>
               </div>
-              <span className="font-mono text-[11px] text-slate-400 tabular-nums dark:text-slate-500">
-                {quotaPercent}%
-              </span>
-            </div>
+            )}
           </div>
         </div>
 
-        {videos.length > 0 && (
+        {hasAnyMedia && (
           <div className="flex w-full flex-col gap-2.5 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
             <div className="relative w-full sm:w-56">
               <Search
@@ -205,31 +319,31 @@ export function LibraryView({
                 aria-hidden="true"
               />
               <label htmlFor="library-filter-input" className="sr-only">
-                Фильтр по медиатеке
+                Поиск по медиатеке
               </label>
               <input
                 id="library-filter-input"
                 type="search"
                 value={filterText}
                 onChange={(e) => setFilterText(e.target.value)}
-                placeholder="Поиск в сохранённых..."
+                placeholder="Поиск в медиатеке..."
                 className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white py-1.5 pr-3 pl-9 text-sm text-slate-900 placeholder:text-slate-400 focus:border-[#2563EB] focus:outline-none dark:border-slate-700/90 dark:bg-[#111827] dark:text-slate-100 dark:placeholder:text-slate-500"
               />
             </div>
 
             <div
               role="group"
-              aria-label="Фильтр по площадке"
+              aria-label="Разделы медиатеки"
               className="flex flex-wrap items-center gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800/80"
             >
               {FILTER_OPTIONS.map((opt) => (
                 <button
                   key={opt.id}
                   type="button"
-                  onClick={() => setFilterPlatform(opt.id)}
-                  aria-pressed={filterPlatform === opt.id}
+                  onClick={() => setFilterTab(opt.id)}
+                  aria-pressed={filterTab === opt.id}
                   className={`min-h-[32px] flex-1 shrink-0 whitespace-nowrap rounded-md px-2.5 py-1 text-xs font-semibold transition-colors sm:flex-none ${
-                    filterPlatform === opt.id
+                    filterTab === opt.id
                       ? 'bg-white text-slate-950 shadow-xs dark:bg-[#1E293B] dark:text-white'
                       : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
                   }`}
@@ -306,12 +420,13 @@ export function LibraryView({
             </div>
           ))}
         </div>
-      ) : videos.length === 0 ? (
+      ) : !hasAnyMedia ? (
         <section className="rounded-2xl border border-slate-200 bg-white px-6 py-14 text-center dark:border-slate-800 dark:bg-[#111827]">
           <h2 className="text-lg font-bold text-slate-950 dark:text-white">Медиатека пока пуста</h2>
-          <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-slate-500 dark:text-slate-400">
-            Найдите нужное видео на VK Видео или Rutube через поиск или вставьте прямую ссылку —
-            мы скачаем чистый файл без рекламных пауз, а затем вы сможете перенести его на Google Диск.
+          <p className="mx-auto mt-2 max-w-lg text-sm leading-relaxed text-slate-500 dark:text-slate-400">
+            Начните смотреть любой фильм, сериал или серию мультфильма через поиск — он автоматически
+            закрепится здесь с точным моментом остановки и быстрым переключением серий. Также сюда попадают
+            все скачанные файлы для офлайн-просмотра.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
             <button
@@ -332,7 +447,7 @@ export function LibraryView({
             </button>
           </div>
         </section>
-      ) : filteredVideos.length === 0 ? (
+      ) : !hasFilteredResults ? (
         <div className="rounded-xl border border-slate-200 bg-white px-6 py-10 text-center dark:border-slate-800 dark:bg-[#111827]">
           <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
             По выбранному фильтру ничего не найдено.
@@ -340,7 +455,7 @@ export function LibraryView({
           <button
             type="button"
             onClick={() => {
-              setFilterPlatform('all');
+              setFilterTab('all');
               setFilterText('');
             }}
             className="mt-3 text-sm font-semibold text-[#2563EB] hover:underline dark:text-blue-400"
@@ -349,11 +464,126 @@ export function LibraryView({
           </button>
         </div>
       ) : (
-        <div
-          className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3"
-          data-testid="library-grid"
-        >
-          {filteredVideos.map((video) => {
+        <div className="space-y-10">
+          {/* Primary Section: Continue Watching (pinned series & movies) */}
+          {filteredWatchHistory.length > 0 && (
+            <section aria-label="Продолжить просмотр" className="space-y-4">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="space-y-0.5">
+                  <h2 className="text-lg font-bold tracking-tight text-slate-950 dark:text-white">
+                    Продолжить просмотр
+                    <span className="ml-2 font-mono text-sm font-normal text-slate-400 tabular-nums dark:text-slate-500">
+                      {filteredWatchHistory.length}
+                    </span>
+                  </h2>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    Прогресс и активная серия сохраняются автоматически — продолжите с того же места или переключите серию
+                  </p>
+                </div>
+              </div>
+
+              <div
+                className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3"
+                data-testid="continue-watching-grid"
+              >
+                {filteredWatchHistory.map((item) => (
+                  <ContinueWatchingCard
+                    key={item.id}
+                    item={item}
+                    isLoadingNext={loadingNextWatchId === item.id}
+                    isFavorite={isUrlFavorited(favorites, item.seriesUrl || item.activeUrl)}
+                    onToggleFavorite={(target) => onToggleFavorite(favoriteFromWatchHistory(target))}
+                    onResume={onResumeWatch}
+                    onWatchNext={onWatchNextEpisode}
+                    onOpenEpisodes={onOpenWatchEpisodes}
+                    onRemove={onRemoveWatchHistory}
+                  />
+                ))}
+              </div>
+            </section>
+          )}
+
+          {/* Favorites Section */}
+          {filteredFavorites.length > 0 && (
+            <section
+              aria-label="Избранное"
+              className={`space-y-4 ${
+                filteredWatchHistory.length > 0
+                  ? 'border-t border-slate-200 pt-8 dark:border-slate-800'
+                  : ''
+              }`}
+            >
+              <div className="space-y-0.5">
+                <h2 className="text-lg font-bold tracking-tight text-slate-950 dark:text-white">
+                  Избранное
+                  <span className="ml-2 font-mono text-sm font-normal text-slate-400 tabular-nums dark:text-slate-500">
+                    {filteredFavorites.length}
+                  </span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Отмеченные сердечком фильмы, сериалы и аниме — всегда под рукой
+                </p>
+              </div>
+
+              <div
+                className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3"
+                data-testid="favorites-grid"
+              >
+                {filteredFavorites.map((fav) => {
+                  const favKey = normalizeWatchUrlKey(fav.url);
+                  const matchedWatch = watchHistory.find(
+                    (w) =>
+                      normalizeWatchUrlKey(w.seriesUrl || w.activeUrl) === favKey ||
+                      normalizeWatchUrlKey(w.activeUrl) === favKey,
+                  );
+                  return (
+                    <FavoriteCard
+                      key={fav.id}
+                      item={fav}
+                      quality={quality}
+                      savedVideo={findInLibrary(fav.url)}
+                      activeJob={findActiveJob(fav.url)}
+                      watchEntry={matchedWatch}
+                      onWatch={onPreviewVideo}
+                      onWatchOffline={onWatch}
+                      onResumeWatch={onResumeWatch}
+                      onOpenEpisodes={onOpenEpisodes}
+                      onDownload={onDownloadVideo}
+                      onRemoveFavorite={(target) => onToggleFavorite(target)}
+                    />
+                  );
+                })}
+              </div>
+            </section>
+          )}
+
+          {/* Offline Downloaded Files Section */}
+          {filteredVideos.length > 0 && (
+            <section
+              aria-label="Скачанные файлы"
+              className={`space-y-4 ${
+                filteredWatchHistory.length > 0 || filteredFavorites.length > 0
+                  ? 'border-t border-slate-200 pt-8 dark:border-slate-800'
+                  : ''
+              }`}
+            >
+              <div className="space-y-0.5">
+                <h2 className="text-lg font-bold tracking-tight text-slate-950 dark:text-white">
+                  Скачанные файлы (офлайн)
+                  <span className="ml-2 font-mono text-sm font-normal text-slate-400 tabular-nums dark:text-slate-500">
+                    {filteredVideos.length}
+                  </span>
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Локальные MP4-файлы на сервере и в Google Диске для просмотра без интернета
+                </p>
+              </div>
+
+              <div
+                className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3"
+                data-testid="library-grid"
+              >
+                {filteredVideos.map((video) => {
             const watchedRatio =
               video.durationSeconds > 0
                 ? video.watchedSeconds / video.durationSeconds
@@ -363,31 +593,68 @@ export function LibraryView({
             const isRestoring = restoringVideoId === video.id;
             const isDriveOnly = video.storageLocation === 'drive';
             const isInDrive = video.storageLocation === 'drive' || video.storageLocation === 'both';
+            const favorited = isUrlFavorited(favorites, video.sourceUrl);
 
             return (
               <article
                 key={video.id}
                 className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-slate-700"
               >
-                <button
-                  type="button"
-                  onClick={() => onWatch(video)}
-                  aria-label={`Воспроизвести «${video.title}»`}
-                  className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
-                >
-                  <VideoThumbnail
-                    thumbnail={video.thumbnail}
-                    platform={video.platform}
-                    title={video.title}
-                    duration={video.durationLabel}
-                    watchedRatio={watchedRatio}
-                  />
-                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
-                    <span className="flex h-12 w-12 scale-95 items-center justify-center rounded-full bg-white/95 text-slate-950 opacity-0 shadow-md transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
-                      <Play className="ml-0.5 h-5 w-5 fill-current" aria-hidden="true" />
-                    </span>
-                  </div>
-                </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => onWatch(video)}
+                    aria-label={`Воспроизвести «${video.title}»`}
+                    className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
+                  >
+                    <VideoThumbnail
+                      thumbnail={video.thumbnail}
+                      platform={video.platform}
+                      title={video.title}
+                      duration={video.durationLabel}
+                      watchedRatio={watchedRatio}
+                    />
+                    <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
+                      <span className="flex h-12 w-12 scale-95 items-center justify-center rounded-full bg-white/95 text-slate-950 opacity-0 shadow-md transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
+                        <Play className="ml-0.5 h-5 w-5 fill-current" aria-hidden="true" />
+                      </span>
+                    </div>
+                  </button>
+
+                  {isSafeHttpUrl(video.sourceUrl) && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onToggleFavorite({
+                          title: video.title,
+                          url: video.sourceUrl,
+                          platform: video.platform,
+                          channel: video.channel,
+                          duration: video.durationLabel,
+                          durationSeconds: video.durationSeconds,
+                          thumbnail: video.thumbnail,
+                        })
+                      }
+                      aria-pressed={favorited}
+                      aria-label={
+                        favorited
+                          ? `Убрать «${video.title}» из избранного`
+                          : `Добавить «${video.title}» в избранное`
+                      }
+                      title={favorited ? 'В избранном' : 'В избранное'}
+                      className={`absolute top-2 right-2 inline-flex h-8 w-8 items-center justify-center rounded-lg shadow-sm backdrop-blur-xs transition-all duration-150 ${
+                        favorited
+                          ? 'bg-rose-600/95 text-white hover:bg-rose-700'
+                          : 'bg-black/55 text-white/90 opacity-0 hover:bg-black/80 hover:text-white focus-visible:opacity-100 group-hover:opacity-100'
+                      }`}
+                    >
+                      <Heart
+                        className={`h-4 w-4 ${favorited ? 'fill-current' : ''}`}
+                        aria-hidden="true"
+                      />
+                    </button>
+                  )}
+                </div>
 
                 <div className="flex flex-1 flex-col justify-between gap-4 p-4">
                   <div className="space-y-1.5">
@@ -544,6 +811,9 @@ export function LibraryView({
               </article>
             );
           })}
+              </div>
+            </section>
+          )}
         </div>
       )}
 

@@ -4,7 +4,7 @@ import {
   Check,
   Download,
   ExternalLink,
-  Eye,
+  Heart,
   ListVideo,
   Loader2,
   Play,
@@ -14,12 +14,15 @@ import {
 import type {
   DownloadJob,
   EconomyMode,
+  FavoriteItem,
+  FavoriteUpsertPayload,
   LibraryVideo,
   SearchProgressEvent,
   SearchResponse,
   SearchScope,
   VideoQuality,
   VideoSearchResult,
+  WatchHistoryItem,
 } from '../shared/types';
 import {
   extractHostnameLabel,
@@ -29,7 +32,15 @@ import {
   MAX_TOTAL_MEDIA_BYTES,
   platformLabel,
 } from '../shared/videoUtils';
+import {
+  favoriteFromSearchResult,
+  favoriteFromWatchHistory,
+  isUrlFavorited,
+} from '../shared/favorites';
+import { normalizeWatchUrlKey } from '../shared/watchHistory';
 import { HERO_CINEMA_IMAGE, platformAccentClass } from '../lib/covers';
+import { ContinueWatchingCard } from './ContinueWatchingCard';
+import { FavoriteCard } from './FavoriteCard';
 import { VideoThumbnail } from './VideoThumbnail';
 
 interface SearchViewProps {
@@ -55,11 +66,20 @@ interface SearchViewProps {
   }) => void;
   onSearchDeeper: () => void;
   library: LibraryVideo[];
+  watchHistory: WatchHistoryItem[];
+  favorites: FavoriteItem[];
+  loadingNextWatchId: string | null;
   downloads: DownloadJob[];
   onDownloadVideo: (video: VideoSearchResult) => void;
   onOpenEpisodes: (video: VideoSearchResult) => void;
   onPreviewVideo: (video: VideoSearchResult) => void;
   onWatchVideo: (video: LibraryVideo) => void;
+  onResumeWatch: (item: WatchHistoryItem) => void;
+  onWatchNextEpisode: (item: WatchHistoryItem) => void;
+  onOpenWatchEpisodes: (item: WatchHistoryItem) => void;
+  onRemoveWatchHistory: (id: string) => void;
+  onToggleFavorite: (payload: FavoriteUpsertPayload) => void;
+  onGoToLibrary: (initialFilter?: 'all' | 'favorites') => void;
   onOpenDirectUrl: () => void;
 }
 
@@ -97,11 +117,20 @@ export function SearchView({
   onSearch,
   onSearchDeeper,
   library,
+  watchHistory,
+  favorites,
+  loadingNextWatchId,
   downloads,
   onDownloadVideo,
   onOpenEpisodes,
   onPreviewVideo,
   onWatchVideo,
+  onResumeWatch,
+  onWatchNextEpisode,
+  onOpenWatchEpisodes,
+  onRemoveWatchHistory,
+  onToggleFavorite,
+  onGoToLibrary,
   onOpenDirectUrl,
 }: SearchViewProps) {
   const [validationError, setValidationError] = useState<string | null>(null);
@@ -441,10 +470,10 @@ export function SearchView({
                 </div>
               </div>
 
-              {/* Download quality selector */}
+              {/* Video quality selector */}
               <div className="flex items-center justify-between gap-2 text-xs text-slate-600 sm:justify-start dark:text-slate-400">
                 <label htmlFor="quality-select" className="shrink-0 font-medium">
-                  Качество скачивания:
+                  Качество видео:
                 </label>
                 <select
                   id="quality-select"
@@ -912,62 +941,93 @@ export function SearchView({
                     video.platform === 'web'
                       ? extractHostnameLabel(video.url)
                       : platformLabel(video.platform);
+                  const favorited = isUrlFavorited(favorites, video.url);
 
                   return (
                     <article
                       key={`${video.id}-${video.url}`}
+                      data-testid="search-result-card"
                       className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors duration-150 hover:border-slate-300 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-slate-700"
                     >
-                      {isExternalWebCard ? (
-                        <a
-                          href={safeHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          aria-label={`Открыть сайт «${video.title}»`}
-                          className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
-                        >
-                          <VideoThumbnail
-                            thumbnail={video.thumbnail}
-                            platform={video.platform}
-                            title={video.title}
-                            duration={video.duration}
-                          />
-                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
-                            <span className="flex h-11 w-11 scale-95 items-center justify-center rounded-full bg-white/95 text-slate-950 opacity-0 shadow-md transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
-                              <ExternalLink className="h-5 w-5" aria-hidden="true" />
-                            </span>
-                          </div>
-                        </a>
-                      ) : (
+                      <div className="relative">
+                        {isExternalWebCard ? (
+                          <a
+                            href={safeHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            aria-label={`Открыть сайт «${video.title}»`}
+                            className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
+                          >
+                            <VideoThumbnail
+                              thumbnail={video.thumbnail}
+                              platform={video.platform}
+                              title={video.title}
+                              duration={video.duration}
+                            />
+                            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
+                              <span className="flex h-11 w-11 scale-95 items-center justify-center rounded-full bg-white/95 text-slate-950 opacity-0 shadow-md transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
+                                <ExternalLink className="h-5 w-5" aria-hidden="true" />
+                              </span>
+                            </div>
+                          </a>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              video.hasEpisodes
+                                ? onOpenEpisodes(video)
+                                : savedVideo
+                                  ? onWatchVideo(savedVideo)
+                                  : onPreviewVideo(video)
+                            }
+                            aria-label={
+                              video.hasEpisodes
+                                ? `Открыть список серий «${video.title}»`
+                                : `Смотреть «${video.title}»`
+                            }
+                            className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
+                          >
+                            <VideoThumbnail
+                              thumbnail={video.thumbnail}
+                              platform={video.platform}
+                              title={video.title}
+                              duration={video.duration}
+                            />
+                            <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
+                              <span className="flex h-11 w-11 scale-95 items-center justify-center rounded-full bg-white/95 text-slate-950 opacity-0 shadow-md transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
+                                {video.hasEpisodes ? (
+                                  <ListVideo className="h-5 w-5" aria-hidden="true" />
+                                ) : (
+                                  <Play className="ml-0.5 h-5 w-5 fill-current" aria-hidden="true" />
+                                )}
+                              </span>
+                            </div>
+                          </button>
+                        )}
+
                         <button
                           type="button"
-                          onClick={() =>
-                            video.hasEpisodes ? onOpenEpisodes(video) : onPreviewVideo(video)
-                          }
+                          onClick={() => onToggleFavorite(favoriteFromSearchResult(video))}
+                          aria-pressed={favorited}
                           aria-label={
-                            video.hasEpisodes
-                              ? `Открыть список серий «${video.title}»`
-                              : `Предпросмотр «${video.title}»`
+                            favorited
+                              ? `Убрать «${video.title}» из избранного`
+                              : `Добавить «${video.title}» в избранное`
                           }
-                          className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
+                          title={favorited ? 'В избранном' : 'В избранное'}
+                          data-testid="card-favorite-btn"
+                          className={`absolute top-2 right-2 inline-flex h-8 w-8 items-center justify-center rounded-lg shadow-sm backdrop-blur-xs transition-all duration-150 ${
+                            favorited
+                              ? 'bg-rose-600/95 text-white hover:bg-rose-700'
+                              : 'bg-black/55 text-white/90 hover:bg-black/80 hover:text-white'
+                          }`}
                         >
-                          <VideoThumbnail
-                            thumbnail={video.thumbnail}
-                            platform={video.platform}
-                            title={video.title}
-                            duration={video.duration}
+                          <Heart
+                            className={`h-4 w-4 ${favorited ? 'fill-current' : ''}`}
+                            aria-hidden="true"
                           />
-                          <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/0 transition-colors duration-200 group-hover:bg-black/25">
-                            <span className="flex h-11 w-11 scale-95 items-center justify-center rounded-full bg-white/95 text-slate-950 opacity-0 shadow-md transition-all duration-200 group-hover:scale-100 group-hover:opacity-100">
-                              {video.hasEpisodes ? (
-                                <ListVideo className="h-5 w-5" aria-hidden="true" />
-                              ) : (
-                                <Play className="ml-0.5 h-5 w-5 fill-current" aria-hidden="true" />
-                              )}
-                            </span>
-                          </div>
                         </button>
-                      )}
+                      </div>
 
                       <div className="flex flex-1 flex-col justify-between gap-4 p-4">
                         <div className="space-y-1.5">
@@ -1030,20 +1090,21 @@ export function SearchView({
                           )}
                         </div>
 
+                        {/* Big primary Watch button + small secondary Download button */}
                         <div className="flex items-center gap-2 pt-1">
                           {video.hasEpisodes ? (
                             <button
                               type="button"
                               onClick={() => onOpenEpisodes(video)}
-                              aria-label={`Выбрать серию «${video.title}»`}
-                              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-slate-950 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#2563EB] dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-[#2563EB] dark:hover:text-white"
+                              aria-label={`Смотреть серии «${video.title}»`}
+                              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
                             >
-                              <ListVideo className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                              <Play className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
                               <span>
-                                Выбрать серию
+                                Смотреть
                                 {video.episodesCount && video.episodesCount > 0
-                                  ? ` (${video.episodesCount})`
-                                  : ''}
+                                  ? ` · ${video.episodesCount} сер.`
+                                  : ' серии'}
                               </span>
                             </button>
                           ) : savedVideo ? (
@@ -1054,18 +1115,8 @@ export function SearchView({
                               className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-700"
                             >
                               <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                              <span>Смотреть без рекламы</span>
+                              <span>Смотреть (офлайн)</span>
                             </button>
-                          ) : activeJob ? (
-                            <div className="flex min-h-[40px] flex-1 items-center justify-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-semibold text-slate-700 dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200">
-                              <Loader2
-                                className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400"
-                                aria-hidden="true"
-                              />
-                              <span className="font-mono tabular-nums">
-                                Загрузка {activeJob.progress}%
-                              </span>
-                            </div>
                           ) : isExternalWebCard ? (
                             <a
                               href={safeHref}
@@ -1080,41 +1131,57 @@ export function SearchView({
                           ) : (
                             <button
                               type="button"
-                              onClick={() => onDownloadVideo(video)}
-                              aria-label={`Скачать «${video.title}»${estimatedSize ? ` (${estimatedSize})` : ''}`}
-                              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-950 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#2563EB] dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-[#2563EB] dark:hover:text-white"
+                              onClick={() => onPreviewVideo(video)}
+                              aria-label={`Смотреть «${video.title}»`}
+                              data-testid="card-watch-btn"
+                              className="inline-flex min-h-[40px] flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-[#2563EB] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
                             >
-                              <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                              <span>Скачать</span>
-                              {estimatedSize && (
-                                <span className="font-mono text-[11px] font-medium opacity-75 tabular-nums">
-                                  · {estimatedSize}
-                                </span>
-                              )}
+                              <Play className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
+                              <span>Смотреть</span>
                             </button>
                           )}
 
-                          {isExternalWebCard ? (
+                          {/* Small secondary button: Download (or Episode list / active progress) */}
+                          {video.hasEpisodes ? (
+                            <button
+                              type="button"
+                              onClick={() => onOpenEpisodes(video)}
+                              aria-label={`Выбрать серию «${video.title}»`}
+                              title="Список всех серий и загрузка"
+                              className="inline-flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 transition-colors hover:border-[#2563EB]/40 hover:bg-blue-50/50 hover:text-[#2563EB] dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60 dark:hover:bg-blue-950/50 dark:hover:text-blue-400"
+                            >
+                              <ListVideo className="h-4 w-4" aria-hidden="true" />
+                            </button>
+                          ) : activeJob ? (
+                            <div
+                              title={`Загрузка ${activeJob.progress}%`}
+                              aria-label={`Загрузка «${video.title}» ${activeJob.progress}%`}
+                              className="inline-flex h-[40px] min-w-[40px] shrink-0 items-center justify-center gap-1 rounded-lg border border-slate-200 bg-slate-50 px-2 font-mono text-[11px] font-semibold text-slate-700 tabular-nums dark:border-slate-700 dark:bg-slate-800/80 dark:text-slate-200"
+                            >
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400"
+                                aria-hidden="true"
+                              />
+                              <span>{activeJob.progress}%</span>
+                            </div>
+                          ) : !savedVideo ? (
                             <button
                               type="button"
                               onClick={() => onDownloadVideo(video)}
-                              aria-label={`Попробовать скачать видео с «${video.title}»`}
-                              title="Попробовать извлечь видеопоток с сайта"
+                              aria-label={`Скачать «${video.title}»${estimatedSize ? ` (${estimatedSize})` : ''}`}
+                              title={
+                                isExternalWebCard
+                                  ? 'Попробовать извлечь видеопоток с сайта'
+                                  : estimatedSize
+                                    ? `Скачать (${estimatedSize})`
+                                    : 'Скачать в медиатеку'
+                              }
+                              data-testid="card-download-btn"
                               className="inline-flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 transition-colors hover:border-[#2563EB]/40 hover:bg-blue-50/50 hover:text-[#2563EB] dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60 dark:hover:bg-blue-950/50 dark:hover:text-blue-400"
                             >
                               <Download className="h-4 w-4" aria-hidden="true" />
                             </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => onPreviewVideo(video)}
-                              aria-label={`Предпросмотр видео «${video.title}»`}
-                              title="Предпросмотр без рекламы"
-                              className="inline-flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-lg border border-slate-200 text-slate-600 transition-colors hover:border-[#2563EB]/40 hover:bg-blue-50/50 hover:text-[#2563EB] dark:border-slate-700 dark:text-slate-300 dark:hover:border-blue-500/60 dark:hover:bg-blue-950/50 dark:hover:text-blue-400"
-                            >
-                              <Eye className="h-4 w-4" aria-hidden="true" />
-                            </button>
-                          )}
+                          ) : null}
 
                           {!isExternalWebCard && (
                             <a
@@ -1180,6 +1247,103 @@ export function SearchView({
               </div>
             </div>
           )}
+        </section>
+      )}
+
+      {/* Continue Watching quick-resume shelf on initial screen */}
+      {!hasResults && !isSearching && watchHistory.length > 0 && (
+        <section
+          aria-label="Продолжить просмотр"
+          data-testid="home-continue-watching"
+          className="space-y-4 border-t border-slate-200 pt-8 dark:border-slate-800"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div className="space-y-0.5">
+              <h2 className="text-lg font-bold tracking-tight text-slate-950 dark:text-white">
+                Продолжить просмотр
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Недавние сериалы, мультфильмы и фильмы из вашей медиатеки
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onGoToLibrary('all')}
+              className="text-xs font-semibold text-[#2563EB] transition-colors hover:underline dark:text-blue-400"
+            >
+              Вся медиатека ({watchHistory.length + favorites.length + library.length}) →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+            {watchHistory.slice(0, 3).map((item) => (
+              <ContinueWatchingCard
+                key={item.id}
+                item={item}
+                isLoadingNext={loadingNextWatchId === item.id}
+                isFavorite={isUrlFavorited(favorites, item.seriesUrl || item.activeUrl)}
+                onToggleFavorite={(target) => onToggleFavorite(favoriteFromWatchHistory(target))}
+                onResume={onResumeWatch}
+                onWatchNext={onWatchNextEpisode}
+                onOpenEpisodes={onOpenWatchEpisodes}
+                onRemove={onRemoveWatchHistory}
+              />
+            ))}
+          </div>
+        </section>
+      )}
+
+      {/* Favorites quick shelf on initial screen */}
+      {!hasResults && !isSearching && favorites.length > 0 && (
+        <section
+          aria-label="Избранное"
+          data-testid="home-favorites"
+          className="space-y-4 border-t border-slate-200 pt-8 dark:border-slate-800"
+        >
+          <div className="flex flex-wrap items-baseline justify-between gap-2">
+            <div className="space-y-0.5">
+              <h2 className="text-lg font-bold tracking-tight text-slate-950 dark:text-white">
+                Избранное
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Сохранённые фильмы, сериалы и аниме для быстрого просмотра
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => onGoToLibrary('favorites')}
+              className="text-xs font-semibold text-[#2563EB] transition-colors hover:underline dark:text-blue-400"
+            >
+              Всё избранное ({favorites.length}) →
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">
+            {favorites.slice(0, 3).map((fav) => {
+              const favKey = normalizeWatchUrlKey(fav.url);
+              const matchedWatch = watchHistory.find(
+                (w) =>
+                  normalizeWatchUrlKey(w.seriesUrl || w.activeUrl) === favKey ||
+                  normalizeWatchUrlKey(w.activeUrl) === favKey,
+              );
+              return (
+                <FavoriteCard
+                  key={fav.id}
+                  item={fav}
+                  quality={quality}
+                  savedVideo={findInLibrary(fav.url)}
+                  activeJob={findActiveJob(fav.url)}
+                  watchEntry={matchedWatch}
+                  onWatch={onPreviewVideo}
+                  onWatchOffline={onWatchVideo}
+                  onResumeWatch={onResumeWatch}
+                  onOpenEpisodes={onOpenEpisodes}
+                  onDownload={onDownloadVideo}
+                  onRemoveFavorite={(target) => onToggleFavorite(target)}
+                />
+              );
+            })}
+          </div>
         </section>
       )}
 

@@ -1,23 +1,28 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
+  CheckCircle2,
   Clock,
   Download,
   ExternalLink,
-  Eye,
   Film,
+  Heart,
   Loader2,
   Play,
   Search,
+  SkipForward,
   X,
 } from 'lucide-react';
 import type {
   DownloadJob,
   EpisodeItem,
   EpisodesResponse,
+  FavoriteUpsertPayload,
   LibraryVideo,
   VideoQuality,
   VideoSearchResult,
+  WatchHistoryItem,
+  WatchPlaybackContext,
 } from '../shared/types';
 import {
   extractHostnameLabel,
@@ -25,6 +30,15 @@ import {
   isSafeHttpUrl,
   platformLabel,
 } from '../shared/videoUtils';
+import {
+  buildWatchHistoryId,
+  computeWatchPercent,
+  findEpisodeNeighbors,
+  formatWatchPosition,
+  getSavedEpisodeProgress,
+  isWatchCompleted,
+  normalizeWatchUrlKey,
+} from '../shared/watchHistory';
 import { apiFetchEpisodes } from '../lib/api';
 import { getThumbnailSrc, platformAccentClass } from '../lib/covers';
 
@@ -34,9 +48,12 @@ interface EpisodePickerModalProps {
   onQualityChange: (q: VideoQuality) => void;
   library: LibraryVideo[];
   downloads: DownloadJob[];
+  watchHistory: WatchHistoryItem[];
+  isFavorite?: boolean;
+  onToggleFavorite?: (payload: FavoriteUpsertPayload) => void;
   onClose: () => void;
   onDownloadEpisode: (video: VideoSearchResult) => void;
-  onPreviewEpisode: (video: VideoSearchResult) => void;
+  onWatchEpisode: (context: WatchPlaybackContext) => void;
   onWatchVideo: (video: LibraryVideo) => void;
 }
 
@@ -46,9 +63,12 @@ export function EpisodePickerModal({
   onQualityChange,
   library,
   downloads,
+  watchHistory,
+  isFavorite = false,
+  onToggleFavorite,
   onClose,
   onDownloadEpisode,
-  onPreviewEpisode,
+  onWatchEpisode,
   onWatchVideo,
 }: EpisodePickerModalProps) {
   const [data, setData] = useState<EpisodesResponse | null>(null);
@@ -150,6 +170,28 @@ export function EpisodePickerModal({
     });
   }, [data, selectedSeason, episodeFilter]);
 
+  const seriesHistory = useMemo(() => {
+    if (!video) return undefined;
+    const expectedId = buildWatchHistoryId({
+      seriesUrl: video.url,
+      activeUrl: video.url,
+    });
+    return watchHistory.find(
+      (entry) =>
+        entry.id === expectedId ||
+        (entry.seriesUrl && normalizeWatchUrlKey(entry.seriesUrl) === normalizeWatchUrlKey(video.url)),
+    );
+  }, [video, watchHistory]);
+
+  const historyNeighbors = useMemo(() => {
+    if (!seriesHistory || !data?.episodes?.length) return null;
+    return findEpisodeNeighbors(
+      data.episodes,
+      seriesHistory.activeEpisodeNumber,
+      seriesHistory.activeUrl,
+    );
+  }, [seriesHistory, data?.episodes]);
+
   if (!video) return null;
 
   const findInLibrary = (url: string) =>
@@ -187,8 +229,23 @@ export function EpisodePickerModal({
     onDownloadEpisode(buildEpisodeSearchItem(ep));
   };
 
-  const handlePreviewClick = (ep: EpisodeItem) => {
-    onPreviewEpisode(buildEpisodeSearchItem(ep));
+  const handleWatchClick = (ep: EpisodeItem) => {
+    const savedEp = getSavedEpisodeProgress(seriesHistory, ep.downloadUrl, ep.number);
+    const resumeSec =
+      savedEp && savedEp.watchedSeconds > 5 && !savedEp.completed
+        ? savedEp.watchedSeconds
+        : 0;
+    onWatchEpisode({
+      video: buildEpisodeSearchItem(ep),
+      seriesUrl: video.url,
+      seriesTitle: data?.title || video.title,
+      seriesPoster: data?.poster || video.thumbnail,
+      totalEpisodes: data?.episodes.length || data?.totalEpisodes || video.episodesCount,
+      episodes: data?.episodes,
+      episodeNumber: ep.number,
+      episodeTitle: ep.title,
+      initialWatchedSeconds: resumeSec,
+    });
   };
 
   const posterSrc = getThumbnailSrc(data?.poster || video.thumbnail, video.platform);
@@ -283,14 +340,47 @@ export function EpisodePickerModal({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть выбор серий"
-            className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {onToggleFavorite && (
+              <button
+                type="button"
+                onClick={() =>
+                  onToggleFavorite({
+                    title: data?.title || video.title,
+                    url: video.url,
+                    platform: video.platform,
+                    channel: video.channel,
+                    duration: data?.averageDuration || video.duration,
+                    thumbnail: data?.poster || video.thumbnail,
+                    hasEpisodes: true,
+                    episodesCount: data?.episodes.length || data?.totalEpisodes || video.episodesCount,
+                  })
+                }
+                aria-pressed={isFavorite}
+                aria-label={
+                  isFavorite
+                    ? `Убрать «${data?.title || video.title}» из избранного`
+                    : `Добавить «${data?.title || video.title}» в избранное`
+                }
+                title={isFavorite ? 'В избранном' : 'В избранное'}
+                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border transition-colors ${
+                  isFavorite
+                    ? 'border-rose-500/60 bg-rose-50 text-rose-600 hover:bg-rose-100 dark:border-rose-500/50 dark:bg-rose-950/60 dark:text-rose-400 dark:hover:bg-rose-950'
+                    : 'border-slate-200 text-slate-500 hover:bg-slate-100 hover:text-slate-900 dark:border-slate-700 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100'
+                }`}
+              >
+                <Heart className={`h-4 w-4 ${isFavorite ? 'fill-current' : ''}`} aria-hidden="true" />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть выбор серий"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-900 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
         </div>
 
         {/* Episode list body */}
@@ -344,7 +434,46 @@ export function EpisodePickerModal({
               </button>
             </div>
           ) : (
-            <div className="space-y-3">
+            <div className="space-y-3.5">
+              {/* Continue Watching strip when user already started this release */}
+              {seriesHistory && historyNeighbors?.current && (
+                <div className="flex flex-col justify-between gap-3 rounded-xl border border-blue-200/80 bg-blue-50/50 p-3.5 sm:flex-row sm:items-center dark:border-blue-900/60 dark:bg-blue-950/30">
+                  <div className="min-w-0 space-y-0.5">
+                    <p className="text-xs font-semibold text-[#2563EB] dark:text-blue-400">
+                      Закреплено в медиатеке · Серия {historyNeighbors.current.number}
+                      {seriesHistory.durationSeconds > 0 && (
+                        <span className="ml-1.5 font-mono font-normal text-slate-600 tabular-nums dark:text-slate-300">
+                          · {formatWatchPosition(seriesHistory.watchedSeconds, seriesHistory.durationSeconds)}
+                        </span>
+                      )}
+                    </p>
+                    <p className="truncate text-sm font-semibold text-slate-950 dark:text-white">
+                      {historyNeighbors.current.title}
+                    </p>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleWatchClick(historyNeighbors.current!)}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
+                    >
+                      <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                      <span>Продолжить · {historyNeighbors.current.number} сер.</span>
+                    </button>
+                    {historyNeighbors.next && (
+                      <button
+                        type="button"
+                        onClick={() => handleWatchClick(historyNeighbors.next!)}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                      >
+                        <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>{historyNeighbors.next.number} сер.</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {(detectedSeasons.length >= 2 || data.episodes.length > 15) && (
                 <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
                   {detectedSeasons.length >= 2 ? (
@@ -411,6 +540,25 @@ export function EpisodePickerModal({
                   {filteredEpisodes.map((ep, idx) => {
                     const saved = findInLibrary(ep.downloadUrl);
                     const activeJob = findActiveJob(ep.downloadUrl);
+                    const epProgress = getSavedEpisodeProgress(
+                      seriesHistory,
+                      ep.downloadUrl,
+                      ep.number,
+                    );
+                    const epDurationSec = epProgress?.durationSeconds || ep.durationSeconds || 0;
+                    const epPercent = epProgress
+                      ? computeWatchPercent(epProgress.watchedSeconds, epDurationSec)
+                      : 0;
+                    const epCompleted = Boolean(
+                      epProgress?.completed ||
+                        (epProgress && isWatchCompleted(epProgress.watchedSeconds, epDurationSec)),
+                    );
+                    const isCurrentActiveEp = Boolean(
+                      seriesHistory &&
+                        (normalizeWatchUrlKey(seriesHistory.activeUrl) ===
+                          normalizeWatchUrlKey(ep.downloadUrl) ||
+                          seriesHistory.activeEpisodeNumber === ep.number),
+                    );
                     const dubbingText =
                       ep.dubbings && ep.dubbings.length > 0
                         ? ep.dubbings.slice(0, 3).join(', ')
@@ -432,71 +580,111 @@ export function EpisodePickerModal({
                     return (
                       <li
                         key={`${ep.number}-${idx}`}
-                        className="flex flex-col gap-3 px-4 py-3 transition-colors hover:bg-slate-50/70 sm:flex-row sm:items-center sm:justify-between dark:hover:bg-slate-800/50"
+                        className={`flex flex-col gap-3 px-4 py-3 transition-colors sm:flex-row sm:items-center sm:justify-between ${
+                          isCurrentActiveEp
+                            ? 'bg-blue-50/50 hover:bg-blue-50/70 dark:bg-blue-950/25 dark:hover:bg-blue-950/35'
+                            : 'hover:bg-slate-50/70 dark:hover:bg-slate-800/50'
+                        }`}
                       >
                         <div className="flex min-w-0 items-center gap-3.5">
-                          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-slate-100 font-mono text-xs font-bold text-slate-700 tabular-nums dark:bg-slate-800 dark:text-slate-200">
+                          <span
+                            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg font-mono text-xs font-bold tabular-nums ${
+                              isCurrentActiveEp
+                                ? 'bg-[#2563EB] text-white'
+                                : epCompleted
+                                  ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/70 dark:text-emerald-400'
+                                  : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                            }`}
+                          >
                             {ep.number}
                           </span>
 
-                          <div className="min-w-0 space-y-0.5">
+                          <div className="min-w-0 space-y-1">
                             <p className="truncate text-sm font-semibold text-slate-950 dark:text-slate-50">
                               {alreadyMentionsEpisode
                                 ? ep.title
                                 : `Серия ${ep.number} · ${ep.title}`}
                             </p>
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
-                          {displayDuration && (
-                            <span className="font-mono tabular-nums">{displayDuration}</span>
-                          )}
-                          {estimatedSize && (
-                            <>
-                              {displayDuration && <span aria-hidden="true">·</span>}
-                              <span className="font-mono font-medium text-slate-600 tabular-nums dark:text-slate-300">
-                                {estimatedSize}
-                              </span>
-                            </>
-                          )}
-                          {dubbingText && (
-                            <>
-                              {(displayDuration || estimatedSize) && (
-                                <span aria-hidden="true">·</span>
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500 dark:text-slate-400">
+                              {displayDuration && (
+                                <span className="font-mono tabular-nums">{displayDuration}</span>
                               )}
-                              <span className="truncate">{dubbingText}</span>
-                            </>
-                          )}
+                              {estimatedSize && (
+                                <>
+                                  {displayDuration && <span aria-hidden="true">·</span>}
+                                  <span className="font-mono font-medium text-slate-600 tabular-nums dark:text-slate-300">
+                                    {estimatedSize}
+                                  </span>
+                                </>
+                              )}
+                              {epCompleted ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1 font-medium text-emerald-700 dark:text-emerald-400">
+                                    <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                    <span>Просмотрено</span>
+                                  </span>
+                                </>
+                              ) : epProgress && epProgress.watchedSeconds > 5 ? (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono font-medium text-[#2563EB] tabular-nums dark:text-blue-400">
+                                    На {formatWatchPosition(epProgress.watchedSeconds, epDurationSec)}
+                                  </span>
+                                </>
+                              ) : null}
+                              {dubbingText && (
+                                <>
+                                  {(displayDuration || estimatedSize) && (
+                                    <span aria-hidden="true">·</span>
+                                  )}
+                                  <span className="truncate">{dubbingText}</span>
+                                </>
+                              )}
+                            </div>
+                            {epPercent > 0 && !epCompleted && (
+                              <div className="h-1 max-w-[180px] overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+                                <div
+                                  className="h-full rounded-full bg-[#2563EB]"
+                                  style={{ width: `${Math.max(5, epPercent)}%` }}
+                                />
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    </div>
 
-                    <div className="flex shrink-0 items-center gap-2 sm:pl-4">
-                      {!isWebEpisode && (
-                        <button
-                          type="button"
-                          onClick={() => handlePreviewClick(ep)}
-                          aria-label={`Предпросмотр серии ${ep.number}`}
-                          title="Предпросмотр серии без рекламы"
-                          className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition-colors hover:border-[#2563EB]/40 hover:bg-blue-50/50 hover:text-[#2563EB] sm:min-h-[36px] sm:flex-none dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-200 dark:hover:border-blue-500/60 dark:hover:bg-blue-950/50 dark:hover:text-blue-400"
-                        >
-                          <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Предпросмотр</span>
-                        </button>
-                      )}
+                        <div className="flex shrink-0 items-center gap-2 sm:pl-4">
+                          {!isWebEpisode && (
+                            <button
+                              type="button"
+                              onClick={() => handleWatchClick(ep)}
+                              aria-label={`Смотреть серию ${ep.number}`}
+                              title="Смотреть без рекламы (закрепится в медиатеке)"
+                              className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8] sm:min-h-[36px] sm:flex-none"
+                            >
+                              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                              <span>
+                                {epProgress && epProgress.watchedSeconds > 5 && !epCompleted
+                                  ? 'Продолжить'
+                                  : 'Смотреть'}
+                              </span>
+                            </button>
+                          )}
 
-                      {saved ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            onClose();
-                            onWatchVideo(saved);
-                          }}
-                          aria-label={`Смотреть серию ${ep.number} без рекламы`}
-                          className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 sm:min-h-[36px] sm:flex-none"
-                        >
-                          <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
-                          <span>Смотреть</span>
-                        </button>
-                      ) : activeJob ? (
+                          {saved ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                onWatchVideo(saved);
+                              }}
+                              aria-label={`Открыть скачанную серию ${ep.number}`}
+                              className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-emerald-700 sm:min-h-[36px] sm:flex-none"
+                            >
+                              <Play className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                              <span>Офлайн</span>
+                            </button>
+                          ) : activeJob ? (
                         <div className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-1.5 text-xs font-semibold text-slate-700 sm:min-h-[36px] sm:flex-none dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200">
                           <Loader2
                             className="h-3.5 w-3.5 animate-spin text-[#2563EB] dark:text-blue-400"
@@ -532,11 +720,11 @@ export function EpisodePickerModal({
                         <button
                           type="button"
                           onClick={() => handleDownloadClick(ep)}
-                          aria-label={`Скачать серию ${ep.number}`}
-                          className="inline-flex min-h-[38px] flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg bg-slate-950 px-3.5 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#2563EB] sm:min-h-[36px] sm:flex-none dark:bg-slate-100 dark:text-slate-950 dark:hover:bg-[#2563EB] dark:hover:text-white"
+                          aria-label={`Скачать серию ${ep.number}${estimatedSize ? ` (${estimatedSize})` : ''}`}
+                          title={estimatedSize ? `Скачать серию ${ep.number} (${estimatedSize})` : `Скачать серию ${ep.number}`}
+                          className="inline-flex h-[38px] w-[38px] shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 transition-colors hover:border-[#2563EB]/40 hover:bg-blue-50/50 hover:text-[#2563EB] sm:h-[36px] sm:w-[36px] dark:border-slate-700 dark:bg-slate-900/70 dark:text-slate-300 dark:hover:border-blue-500/60 dark:hover:bg-blue-950/50 dark:hover:text-blue-400"
                         >
-                          <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                          <span>Скачать</span>
+                          <Download className="h-4 w-4" aria-hidden="true" />
                         </button>
                       )}
                     </div>

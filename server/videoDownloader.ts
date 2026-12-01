@@ -32,6 +32,14 @@ import {
   scoreSearchResult,
 } from '../src/shared/searchRelevance.ts';
 import {
+  formatResolutionHeight,
+  normalizeStreamVariants,
+  parseHlsMasterVariants,
+  selectStreamVariantForQuality,
+  targetHeightForVideoQuality,
+  type ParsedStreamVariant,
+} from '../src/shared/streamQuality.ts';
+import {
   searchAnilibriaDirect,
   searchAnimeVostDirect,
   searchRutubeDirect,
@@ -88,6 +96,8 @@ export interface ExtractedStream {
   referer?: string;
   singleStreamOnly?: boolean;
   progressStart?: number;
+  selectedHeight?: number;
+  variants?: ParsedStreamVariant[];
 }
 
 interface ActiveJobHandle {
@@ -159,56 +169,39 @@ export function clearFinishedDownloadJobs(): number {
 }
 
 function targetHeightForQuality(quality: VideoQuality): number {
-  if (quality === '480p') return 480;
-  if (quality === '720p') return 720;
-  return 1080;
+  return targetHeightForVideoQuality(quality);
 }
 
-async function pickHlsVariant(
+async function resolveHlsVariants(
   masterUrl: string,
   quality: VideoQuality,
   signal: AbortSignal,
-): Promise<string> {
+  referer?: string,
+): Promise<{
+  streamUrl: string;
+  selectedHeight?: number;
+  variants: ParsedStreamVariant[];
+}> {
   try {
-    const { response } = await safeFetch(masterUrl, { signal, timeoutMs: 12000 });
-    if (!response.ok) return masterUrl;
+    const { response, finalUrl } = await safeFetch(masterUrl, {
+      signal,
+      timeoutMs: 12000,
+      headers: referer ? { Referer: referer } : undefined,
+    });
+    if (!response.ok) return { streamUrl: masterUrl, variants: [] };
     const text = await response.text();
-    if (!text.includes('#EXT-X-STREAM-INF')) {
-      return masterUrl;
+    const variants = parseHlsMasterVariants(text, finalUrl || masterUrl);
+    if (variants.length === 0) {
+      return { streamUrl: masterUrl, variants: [] };
     }
-
-    const lines = text.split(/\r?\n/);
-    const variants: Array<{ height: number; bandwidth: number; url: string }> = [];
-
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i].trim();
-      if (!line.startsWith('#EXT-X-STREAM-INF:')) continue;
-      const nextLine = lines[i + 1]?.trim();
-      if (!nextLine || nextLine.startsWith('#')) continue;
-
-      const resMatch = line.match(/RESOLUTION=\d+x(\d+)/i);
-      const bwMatch = line.match(/BANDWIDTH=(\d+)/i);
-      const height = resMatch ? Number(resMatch[1]) : 0;
-      const bandwidth = bwMatch ? Number(bwMatch[1]) : 0;
-      const absolute = new URL(nextLine, masterUrl).toString();
-      variants.push({ height, bandwidth, url: absolute });
-    }
-
-    if (variants.length === 0) return masterUrl;
-
-    const target = targetHeightForQuality(quality);
-    const withinTarget = variants
-      .filter((v) => v.height > 0 && v.height <= target)
-      .sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
-
-    if (withinTarget.length > 0) {
-      return withinTarget[0].url;
-    }
-
-    variants.sort((a, b) => b.height - a.height || b.bandwidth - a.bandwidth);
-    return variants[0].url;
+    const chosen = selectStreamVariantForQuality(variants, quality) ?? variants[0];
+    return {
+      streamUrl: chosen.streamUrl,
+      selectedHeight: chosen.height,
+      variants,
+    };
   } catch {
-    return masterUrl;
+    return { streamUrl: masterUrl, variants: [] };
   }
 }
 
@@ -295,11 +288,11 @@ async function extractRutubeStream(
     );
   }
 
-  const selectedM3u8 = await pickHlsVariant(m3u8, quality, signal);
-  await assertSafeExternalUrl(selectedM3u8);
+  const resolvedHls = await resolveHlsVariants(m3u8, quality, signal, 'https://rutube.ru/');
+  await assertSafeExternalUrl(resolvedHls.streamUrl);
 
   return {
-    streamUrl: selectedM3u8,
+    streamUrl: resolvedHls.streamUrl,
     kind: 'hls',
     title: data.title?.trim() || 'Видео с Rutube',
     channel: data.author?.name?.trim() || 'Rutube',
@@ -312,6 +305,8 @@ async function extractRutubeStream(
         ? data.thumbnail_url
         : undefined,
     referer: 'https://rutube.ru/',
+    selectedHeight: resolvedHls.selectedHeight,
+    variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
   };
 }
 
@@ -394,34 +389,48 @@ async function parseVkPayloadForStream(
   const thumbnail = rawThumb && isSafeHttpUrl(rawThumb) ? rawThumb : undefined;
   const durationSeconds = durMatch ? Number(durMatch[1]) : undefined;
 
-  const qualityOrder =
-    quality === '480p'
-      ? ['480', '360', '240', '720', '1080']
-      : quality === '720p'
-        ? ['720', '480', '360', '1080', '240']
-        : ['1080', '720', '480', '360', '240'];
-
-  // Try direct MP4 qualities in preference order, verifying CDN acceptance (guards against signed-URL 400s)
-  for (const q of qualityOrder) {
+  const allHeights = [2160, 1440, 1080, 720, 480, 360, 240];
+  const collectedMp4Variants: ParsedStreamVariant[] = [];
+  for (const h of allHeights) {
     const mp4Pattern = new RegExp(
-      `"(?:url|mp4_)${q}"\\s*:\\s*"(https?:\\\\?\\/\\\\?\\/[^"]+)"`,
+      `"(?:url|mp4_)${h}"\\s*:\\s*"(https?:\\\\?\\/\\\\?\\/[^"]+)"`,
       'i',
     );
     const match = payloadText.match(mp4Pattern);
     if (match?.[1]) {
       const streamUrl = unescapeJsonUrl(match[1]);
       if (!isSafeHttpUrl(streamUrl)) continue;
+      collectedMp4Variants.push({
+        id: `${h}p`,
+        label: formatResolutionHeight(h),
+        height: h,
+        kind: 'mp4',
+        streamUrl,
+      });
+    }
+  }
+
+  const normalizedMp4 = normalizeStreamVariants(collectedMp4Variants);
+  if (normalizedMp4.length > 0) {
+    const preferredFirst = selectStreamVariantForQuality(normalizedMp4, quality);
+    const orderedToVerify = preferredFirst
+      ? [preferredFirst, ...normalizedMp4.filter((v) => v.id !== preferredFirst.id)]
+      : normalizedMp4;
+
+    for (const candidate of orderedToVerify) {
       try {
-        await assertSafeExternalUrl(streamUrl);
-        if (await verifyStreamReachable(streamUrl, referer, signal)) {
+        await assertSafeExternalUrl(candidate.streamUrl);
+        if (await verifyStreamReachable(candidate.streamUrl, referer, signal)) {
           return {
-            streamUrl,
+            streamUrl: candidate.streamUrl,
             kind: 'mp4',
             title,
             channel,
             durationSeconds,
             thumbnail,
             referer,
+            selectedHeight: candidate.height,
+            variants: normalizedMp4,
           };
         }
       } catch {
@@ -437,16 +446,18 @@ async function parseVkPayloadForStream(
   if (hlsMatch?.[1]) {
     const hlsUrl = unescapeJsonUrl(hlsMatch[1]);
     if (isSafeHttpUrl(hlsUrl)) {
-      const picked = await pickHlsVariant(hlsUrl, quality, signal);
-      await assertSafeExternalUrl(picked);
+      const resolvedHls = await resolveHlsVariants(hlsUrl, quality, signal, referer);
+      await assertSafeExternalUrl(resolvedHls.streamUrl);
       return {
-        streamUrl: picked,
+        streamUrl: resolvedHls.streamUrl,
         kind: 'hls',
         title,
         channel,
         durationSeconds,
         thumbnail,
         referer,
+        selectedHeight: resolvedHls.selectedHeight,
+        variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
       };
     }
   }
@@ -562,15 +573,19 @@ async function extractGenericStream(
 
   if (isDirectMediaUrl(url)) {
     const isHls = /\.m3u8(\?|$)/i.test(new URL(url).pathname);
-    const streamUrl = isHls ? await pickHlsVariant(url, quality, signal) : url;
+    const resolvedHls = isHls
+      ? await resolveHlsVariants(url, quality, signal)
+      : { streamUrl: url, selectedHeight: undefined, variants: [] };
     const baseName = decodeURIComponent(
       new URL(url).pathname.split('/').pop() || 'Видео',
     ).replace(/\.[a-z0-9]+$/i, '');
     return {
-      streamUrl,
+      streamUrl: resolvedHls.streamUrl,
       kind: isHls ? 'hls' : 'mp4',
       title: baseName || 'Видео из сети',
       channel: new URL(url).hostname.replace(/^www\./, ''),
+      selectedHeight: resolvedHls.selectedHeight,
+      variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
     };
   }
 
@@ -594,12 +609,14 @@ async function extractGenericStream(
     contentType.includes('application/x-mpegurl')
   ) {
     await response.body?.cancel().catch(() => {});
-    const picked = await pickHlsVariant(finalUrl, quality, signal);
+    const resolvedHls = await resolveHlsVariants(finalUrl, quality, signal);
     return {
-      streamUrl: picked,
+      streamUrl: resolvedHls.streamUrl,
       kind: 'hls',
       title: new URL(finalUrl).hostname.replace(/^www\./, ''),
       channel: new URL(finalUrl).hostname.replace(/^www\./, ''),
+      selectedHeight: resolvedHls.selectedHeight,
+      variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
     };
   }
 
@@ -612,14 +629,19 @@ async function extractGenericStream(
     const resolvedMedia = parsed.directStreams[0];
     await assertSafeExternalUrl(resolvedMedia);
     const isHls = /\.m3u8(\?|$)/i.test(resolvedMedia);
+    const resolvedHls = isHls
+      ? await resolveHlsVariants(resolvedMedia, quality, signal, finalUrl)
+      : { streamUrl: resolvedMedia, selectedHeight: undefined, variants: [] };
 
     return {
-      streamUrl: isHls ? await pickHlsVariant(resolvedMedia, quality, signal) : resolvedMedia,
+      streamUrl: resolvedHls.streamUrl,
       kind: isHls ? 'hls' : 'mp4',
       title: parsed.title || decodeHtmlTitle(html) || 'Видео из сети',
       channel: new URL(finalUrl).hostname.replace(/^www\./, ''),
       thumbnail: parsed.poster,
       referer: finalUrl,
+      selectedHeight: resolvedHls.selectedHeight,
+      variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
     };
   }
 
@@ -988,28 +1010,39 @@ async function extractAnilibriaStream(
       ? sorted.find((e) => e.ordinal === requestedEpParam)
       : undefined) ?? sorted[0];
 
-  const orderedStreams =
-    quality === '480p'
-      ? [chosen.hls_480, chosen.hls_720, chosen.hls_1080]
-      : quality === '720p'
-        ? [chosen.hls_720, chosen.hls_480, chosen.hls_1080]
-        : [chosen.hls_1080, chosen.hls_720, chosen.hls_480];
+  const makeCleanHls = (candidate?: string | null): string | undefined => {
+    if (typeof candidate !== 'string' || !isSafeHttpUrl(candidate)) return undefined;
+    try {
+      const parsedHls = new URL(candidate);
+      parsedHls.searchParams.set('isWithVideoAds', '0');
+      parsedHls.searchParams.set('isWithVideoAdsAlways', '0');
+      return parsedHls.toString();
+    } catch {
+      return undefined;
+    }
+  };
 
-  const rawHls = orderedStreams.find(
-    (candidate): candidate is string =>
-      typeof candidate === 'string' && isSafeHttpUrl(candidate),
-  );
+  const rawVariants: ParsedStreamVariant[] = [];
+  const url1080 = makeCleanHls(chosen.hls_1080);
+  const url720 = makeCleanHls(chosen.hls_720);
+  const url480 = makeCleanHls(chosen.hls_480);
+  if (url1080) {
+    rawVariants.push({ id: '1080p', label: '1080p', height: 1080, kind: 'hls', streamUrl: url1080 });
+  }
+  if (url720) {
+    rawVariants.push({ id: '720p', label: '720p', height: 720, kind: 'hls', streamUrl: url720 });
+  }
+  if (url480) {
+    rawVariants.push({ id: '480p', label: '480p', height: 480, kind: 'hls', streamUrl: url480 });
+  }
 
-  if (!rawHls) {
+  const variants = normalizeStreamVariants(rawVariants);
+  const selected = selectStreamVariantForQuality(variants, quality);
+  if (!selected) {
     throw new Error('Для выбранной серии AniLibria не найден HLS-поток');
   }
 
-  // Request clean stream without injected video ads
-  const parsedHls = new URL(rawHls);
-  parsedHls.searchParams.set('isWithVideoAds', '0');
-  parsedHls.searchParams.set('isWithVideoAdsAlways', '0');
-  const cleanStreamUrl = parsedHls.toString();
-  await assertSafeExternalUrl(cleanStreamUrl);
+  await assertSafeExternalUrl(selected.streamUrl);
 
   const mainName =
     releaseData?.name?.main?.trim() ||
@@ -1024,7 +1057,7 @@ async function extractAnilibriaStream(
     : undefined;
 
   return {
-    streamUrl: cleanStreamUrl,
+    streamUrl: selected.streamUrl,
     kind: 'hls',
     title: `${mainName}${epLabel}`,
     channel: 'AniLibria',
@@ -1034,6 +1067,8 @@ async function extractAnilibriaStream(
         : undefined,
     thumbnail: thumbnail && isSafeHttpUrl(thumbnail) ? thumbnail : undefined,
     referer: `${usedHost}/`,
+    selectedHeight: selected.height,
+    variants,
   };
 }
 
@@ -1092,17 +1127,22 @@ async function extractAnimeVostStream(
       ? normalizedList.find((e) => e.num === requestedEp)
       : undefined) ?? normalizedList[0];
 
-  const ordered =
-    quality === '480p' ? [chosen.std, chosen.hd] : [chosen.hd, chosen.std];
-  const mp4Url = ordered.find(
-    (c): c is string => typeof c === 'string' && isSafeHttpUrl(c),
-  );
+  // AnimeVost API natively provides hd (720p) and std (480p) — label both honestly
+  const rawVariants: ParsedStreamVariant[] = [];
+  if (typeof chosen.hd === 'string' && isSafeHttpUrl(chosen.hd)) {
+    rawVariants.push({ id: '720p', label: '720p', height: 720, kind: 'mp4', streamUrl: chosen.hd });
+  }
+  if (typeof chosen.std === 'string' && isSafeHttpUrl(chosen.std)) {
+    rawVariants.push({ id: '480p', label: '480p', height: 480, kind: 'mp4', streamUrl: chosen.std });
+  }
+  const variants = normalizeStreamVariants(rawVariants);
+  const selected = selectStreamVariantForQuality(variants, quality);
 
-  if (!mp4Url) {
+  if (!selected) {
     throw new Error('Для выбранной серии AnimeVost не найден видеопоток');
   }
 
-  await assertSafeExternalUrl(mp4Url);
+  await assertSafeExternalUrl(selected.streamUrl);
 
   let title = 'Аниме AnimeVost';
   let thumbnail = chosen.preview && isSafeHttpUrl(chosen.preview) ? chosen.preview : undefined;
@@ -1124,12 +1164,14 @@ async function extractAnimeVostStream(
   }
 
   return {
-    streamUrl: mp4Url,
+    streamUrl: selected.streamUrl,
     kind: 'mp4',
     title: `${title} — Серия ${chosen.num}`,
     channel: 'AnimeVost',
     thumbnail,
     referer: 'https://animevost.org/',
+    selectedHeight: selected.height,
+    variants,
   };
 }
 
@@ -1285,7 +1327,7 @@ async function extractShikimoriStream(
 
 async function extractDailymotionStream(
   url: string,
-  _quality: VideoQuality,
+  quality: VideoQuality,
   signal: AbortSignal,
 ): Promise<ExtractedStream> {
   const videoId = extractDailymotionId(url);
@@ -1314,25 +1356,60 @@ async function extractDailymotionStream(
     throw new Error(`Dailymotion: ${data.error.message}`);
   }
 
-  const candidates = [
-    ...(data.qualities?.['720'] ?? []),
-    ...(data.qualities?.['480'] ?? []),
-    ...(data.qualities?.auto ?? []),
-  ];
-  const m3u8 = candidates.find(
-    (c) => typeof c.url === 'string' && isSafeHttpUrl(c.url),
-  )?.url;
+  const rawVariants: ParsedStreamVariant[] = [];
+  for (const [key, list] of Object.entries(data.qualities ?? {})) {
+    const height = Number(key);
+    if (!Number.isFinite(height) || height <= 0 || !Array.isArray(list)) continue;
+    const hit = list.find((c) => typeof c.url === 'string' && isSafeHttpUrl(c.url));
+    if (hit?.url) {
+      rawVariants.push({
+        id: `${height}p`,
+        label: formatResolutionHeight(height),
+        height,
+        kind: 'hls',
+        streamUrl: hit.url,
+      });
+    }
+  }
 
-  if (!m3u8) {
+  let variants = normalizeStreamVariants(rawVariants);
+  let chosenUrl: string | undefined;
+  let selectedHeight: number | undefined;
+
+  if (variants.length > 0) {
+    const picked = selectStreamVariantForQuality(variants, quality) ?? variants[0];
+    chosenUrl = picked.streamUrl;
+    selectedHeight = picked.height;
+  } else {
+    const autoUrl = (data.qualities?.auto ?? []).find(
+      (c) => typeof c.url === 'string' && isSafeHttpUrl(c.url),
+    )?.url;
+    if (autoUrl) {
+      const resolvedHls = await resolveHlsVariants(
+        autoUrl,
+        quality,
+        signal,
+        'https://www.dailymotion.com/',
+      );
+      chosenUrl = resolvedHls.streamUrl;
+      selectedHeight = resolvedHls.selectedHeight;
+      variants = resolvedHls.variants;
+    }
+  }
+
+  if (!chosenUrl) {
     throw new Error('Для этого ролика Dailymotion не найден открытый HLS-поток');
   }
 
-  await assertSafeExternalUrl(m3u8);
+  await assertSafeExternalUrl(chosenUrl);
   const poster =
-    data.posters?.['720'] || data.posters?.['480'] || Object.values(data.posters ?? {})[0];
+    data.posters?.['1080'] ||
+    data.posters?.['720'] ||
+    data.posters?.['480'] ||
+    Object.values(data.posters ?? {})[0];
 
   return {
-    streamUrl: m3u8,
+    streamUrl: chosenUrl,
     kind: 'hls',
     title: data.title?.trim() || 'Видео Dailymotion',
     channel: data.owner?.screenname?.trim() || 'Dailymotion',
@@ -1340,12 +1417,14 @@ async function extractDailymotionStream(
       typeof data.duration === 'number' && data.duration > 0 ? data.duration : undefined,
     thumbnail: poster && isSafeHttpUrl(poster) ? poster : undefined,
     referer: 'https://www.dailymotion.com/',
+    selectedHeight,
+    variants: variants.length > 0 ? variants : undefined,
   };
 }
 
 async function extractArchiveOrgStream(
   url: string,
-  _quality: VideoQuality,
+  quality: VideoQuality,
   signal: AbortSignal,
 ): Promise<ExtractedStream> {
   const id = extractArchiveOrgId(url);
@@ -1368,12 +1447,15 @@ async function extractArchiveOrgStream(
 
   const mp4Files = (data.files ?? [])
     .filter((f) => typeof f.name === 'string' && f.name.toLowerCase().endsWith('.mp4'))
-    .sort((a, b) => Number(a.size || 0) - Number(b.size || 0));
+    .filter((f) => Number(f.size || 0) < MAX_TOTAL_MEDIA_BYTES)
+    .sort((a, b) =>
+      quality === '480p'
+        ? Number(a.size || 0) - Number(b.size || 0)
+        : Number(b.size || 0) - Number(a.size || 0),
+    );
 
   const chosen =
-    mp4Files.find(
-      (f) => Number(f.size || 0) > 0 && Number(f.size || 0) < MAX_TOTAL_MEDIA_BYTES,
-    ) ?? mp4Files[0];
+    mp4Files.find((f) => Number(f.size || 0) > 0) ?? mp4Files[0];
 
   if (!chosen?.name) {
     throw new Error('В этом материале Archive.org нет MP4-файла');
@@ -1483,44 +1565,55 @@ async function extractPeerTubeStream(
     }>;
   };
 
-  const target = targetHeightForQuality(quality);
   const directFiles = [
     ...(data.files ?? []),
     ...(data.streamingPlaylists?.[0]?.files ?? []),
   ].filter((f) => Boolean(f.fileDownloadUrl || f.fileUrl));
 
   if (directFiles.length > 0) {
-    const sorted = [...directFiles].sort((a, b) => {
-      const ha = a.resolution?.id ?? 0;
-      const hb = b.resolution?.id ?? 0;
-      const aFits = ha > 0 && ha <= target ? 1 : 0;
-      const bFits = hb > 0 && hb <= target ? 1 : 0;
-      if (aFits !== bFits) return bFits - aFits;
-      return hb - ha;
-    });
-    const streamUrl = sorted[0].fileDownloadUrl || sorted[0].fileUrl!;
-    await assertSafeExternalUrl(streamUrl);
-    return {
-      streamUrl,
-      kind: 'mp4',
-      title: data.name?.trim() || 'Видео PeerTube',
-      channel: data.channel?.displayName?.trim() || 'PeerTube',
-      durationSeconds: typeof data.duration === 'number' ? data.duration : undefined,
-      thumbnail: data.previewPath ? `${info.origin}${data.previewPath}` : undefined,
-    };
+    const rawVariants: ParsedStreamVariant[] = [];
+    for (const f of directFiles) {
+      const fileUrl = f.fileDownloadUrl || f.fileUrl;
+      if (!fileUrl || !isSafeHttpUrl(fileUrl)) continue;
+      const height = f.resolution?.id && f.resolution.id > 0 ? f.resolution.id : undefined;
+      rawVariants.push({
+        id: height ? `${height}p` : `mp4-${rawVariants.length + 1}`,
+        label: formatResolutionHeight(height),
+        height,
+        kind: 'mp4',
+        streamUrl: fileUrl,
+      });
+    }
+    const variants = normalizeStreamVariants(rawVariants);
+    const selected = selectStreamVariantForQuality(variants, quality) ?? variants[0];
+    if (selected) {
+      await assertSafeExternalUrl(selected.streamUrl);
+      return {
+        streamUrl: selected.streamUrl,
+        kind: 'mp4',
+        title: data.name?.trim() || 'Видео PeerTube',
+        channel: data.channel?.displayName?.trim() || 'PeerTube',
+        durationSeconds: typeof data.duration === 'number' ? data.duration : undefined,
+        thumbnail: data.previewPath ? `${info.origin}${data.previewPath}` : undefined,
+        selectedHeight: selected.height,
+        variants,
+      };
+    }
   }
 
   const hlsUrl = data.streamingPlaylists?.[0]?.playlistUrl;
   if (hlsUrl && isSafeHttpUrl(hlsUrl)) {
-    const picked = await pickHlsVariant(hlsUrl, quality, signal);
-    await assertSafeExternalUrl(picked);
+    const resolvedHls = await resolveHlsVariants(hlsUrl, quality, signal);
+    await assertSafeExternalUrl(resolvedHls.streamUrl);
     return {
-      streamUrl: picked,
+      streamUrl: resolvedHls.streamUrl,
       kind: 'hls',
       title: data.name?.trim() || 'Видео PeerTube',
       channel: data.channel?.displayName?.trim() || 'PeerTube',
       durationSeconds: typeof data.duration === 'number' ? data.duration : undefined,
       thumbnail: data.previewPath ? `${info.origin}${data.previewPath}` : undefined,
+      selectedHeight: resolvedHls.selectedHeight,
+      variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
     };
   }
 
@@ -1564,28 +1657,28 @@ async function extractMailRuStream(
   };
 
   const videos = metaJson.videos ?? [];
-  const preferred =
-    quality === '480p'
-      ? ['480p', '360p', '720p', '1080p']
-      : quality === '720p'
-        ? ['720p', '480p', '1080p', '360p']
-        : ['1080p', '720p', '480p', '360p'];
+  const rawVariants: ParsedStreamVariant[] = [];
+  for (const v of videos) {
+    if (!v.url) continue;
+    const normalizedUrl = v.url.startsWith('//') ? `https:${v.url}` : v.url;
+    if (!isSafeHttpUrl(normalizedUrl)) continue;
+    const heightMatch = v.key?.match(/(\d{3,4})/);
+    const height = heightMatch ? Number(heightMatch[1]) : undefined;
+    rawVariants.push({
+      id: height ? `${height}p` : (v.key || `mp4-${rawVariants.length + 1}`),
+      label: formatResolutionHeight(height),
+      height,
+      kind: 'mp4',
+      streamUrl: normalizedUrl,
+    });
+  }
 
-  let chosenUrl: string | undefined;
-  for (const key of preferred) {
-    const hit = videos.find((v) => v.key?.toLowerCase() === key && v.url);
-    if (hit?.url) {
-      chosenUrl = hit.url.startsWith('//') ? `https:${hit.url}` : hit.url;
-      break;
-    }
-  }
-  if (!chosenUrl && videos[0]?.url) {
-    chosenUrl = videos[0].url.startsWith('//') ? `https:${videos[0].url}` : videos[0].url;
-  }
-  if (!chosenUrl) {
+  const variants = normalizeStreamVariants(rawVariants);
+  const selected = selectStreamVariantForQuality(variants, quality) ?? variants[0];
+  if (!selected) {
     throw new Error('У этого видео Mail.ru нет открытых MP4-потоков');
   }
-  await assertSafeExternalUrl(chosenUrl);
+  await assertSafeExternalUrl(selected.streamUrl);
 
   const rawPoster = metaJson.meta?.poster;
   const poster = rawPoster
@@ -1595,13 +1688,15 @@ async function extractMailRuStream(
     : undefined;
 
   return {
-    streamUrl: chosenUrl,
+    streamUrl: selected.streamUrl,
     kind: 'mp4',
     title: metaJson.meta?.title?.trim() || 'Видео Mail.ru',
     channel: metaJson.author?.name?.trim() || 'Mail.ru',
     durationSeconds: metaJson.meta?.duration,
     thumbnail: poster && isSafeHttpUrl(poster) ? poster : undefined,
     referer: 'https://my.mail.ru/',
+    selectedHeight: selected.height,
+    variants,
   };
 }
 
@@ -1776,7 +1871,8 @@ async function extractYouTubeViaClipto(
     }
   }
 
-  const height = pickedVideo.height || targetHeightForQuality(quality);
+  const targetH = targetHeightForQuality(quality);
+  const height = pickedVideo.height || (Number.isFinite(targetH) ? targetH : 2160);
   let lastProgress = 10;
   if (jobId) {
     updateJob(jobId, {
@@ -2302,17 +2398,24 @@ async function extractYouTubeStream(
 
         const hlsManifest = data.streamingData?.hlsManifestUrl;
         if (hlsManifest && isSafeHttpUrl(hlsManifest)) {
-          const picked = await pickHlsVariant(hlsManifest, quality, signal);
-          await assertSafeExternalUrl(picked);
+          const resolvedHls = await resolveHlsVariants(
+            hlsManifest,
+            quality,
+            signal,
+            'https://www.youtube.com/',
+          );
+          await assertSafeExternalUrl(resolvedHls.streamUrl);
           await oembedPromise;
           return {
-            streamUrl: picked,
+            streamUrl: resolvedHls.streamUrl,
             kind: 'hls',
             title: title || 'Видео с YouTube',
             channel,
             durationSeconds,
             thumbnail,
             referer: 'https://www.youtube.com/',
+            selectedHeight: resolvedHls.selectedHeight,
+            variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
           };
         }
       }

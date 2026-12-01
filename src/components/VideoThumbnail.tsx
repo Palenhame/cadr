@@ -18,8 +18,8 @@ export function VideoThumbnail({
   duration,
   watchedRatio,
 }: VideoThumbnailProps) {
-  const primarySrc = getThumbnailSrc(thumbnail, platform);
-  const fallbackSrc = PLATFORM_FALLBACK_IMAGES[platform];
+  const fallbackSrc = PLATFORM_FALLBACK_IMAGES[platform] ?? PLATFORM_FALLBACK_IMAGES.web;
+  const primarySrc = getThumbnailSrc(thumbnail, platform) || fallbackSrc;
 
   const [src, setSrc] = useState(primarySrc);
   const [failedCompletely, setFailedCompletely] = useState(false);
@@ -30,7 +30,7 @@ export function VideoThumbnail({
   }, [primarySrc]);
 
   const handleError = () => {
-    if (src !== fallbackSrc) {
+    if (src && fallbackSrc && src !== fallbackSrc) {
       setSrc(fallbackSrc);
     } else {
       setFailedCompletely(true);
@@ -39,7 +39,7 @@ export function VideoThumbnail({
 
   return (
     <div className="relative aspect-video w-full overflow-hidden bg-slate-900">
-      {!failedCompletely ? (
+      {src && !failedCompletely ? (
         <img
           src={src}
           alt={`Обложка видео: ${title}`}

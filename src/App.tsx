@@ -9,6 +9,8 @@ import type {
   DownloadJob,
   DriveOffloadJob,
   EconomyMode,
+  FavoriteItem,
+  FavoriteUpsertPayload,
   LibraryVideo,
   SearchProgressEvent,
   SearchResponse,
@@ -16,23 +18,45 @@ import type {
   TokenStats,
   VideoQuality,
   VideoSearchResult,
+  WatchHistoryItem,
+  WatchHistoryUpsertPayload,
+  WatchPlaybackContext,
 } from './shared/types';
 import {
+  isUrlFavorited,
+  toggleFavoriteItem,
+} from './shared/favorites';
+import {
+  buildWatchHistoryId,
+  extractEpisodeNumberFromTitle,
+  findEpisodeNeighbors,
+  getSavedEpisodeProgress,
+  removeWatchHistoryItem,
+  upsertWatchHistoryItem,
+} from './shared/watchHistory';
+import {
+  apiAddFavorite,
   apiCancelDownload,
   apiClearFinishedDownloads,
   apiClearSearchCache,
   apiCreateDriveStreamSession,
   apiDeleteLibraryVideo,
+  apiDeleteWatchHistory,
   apiFetchDownloads,
   apiFetchDriveOffloads,
+  apiFetchEpisodes,
+  apiFetchFavorites,
   apiFetchLibrary,
   apiFetchTokenStats,
+  apiFetchWatchHistory,
+  apiRemoveFavorite,
   apiRestoreFromDrive,
   apiRevokeDriveSessions,
   apiSearchVideosStream,
   apiStartDownload,
   apiStartDriveOffload,
   apiUpdateWatchProgress,
+  apiUpsertWatchHistory,
 } from './lib/api';
 import {
   getAccessToken,
@@ -42,7 +66,7 @@ import {
 } from './lib/googleAuth';
 import { TopBar, type ActiveTab } from './components/TopBar';
 import { SearchView } from './components/SearchView';
-import { LibraryView } from './components/LibraryView';
+import { LibraryView, type LibraryFilter } from './components/LibraryView';
 import { DownloadsView } from './components/DownloadsView';
 import { TokenEconomyView } from './components/TokenEconomyView';
 import { VideoPlayerModal } from './components/VideoPlayerModal';
@@ -64,7 +88,7 @@ export default function App() {
   const [economyMode, setEconomyMode] = useState<EconomyMode>(
     import.meta.env.VITE_DEFAULT_SEARCH_MODE === 'gigachat' ? 'gigachat' : 'ultra',
   );
-  const [quality, setQuality] = useState<VideoQuality>('720p');
+  const [quality, setQuality] = useState<VideoQuality>('best');
   const [isSearching, setIsSearching] = useState(false);
   const [isSearchingDeeper, setIsSearchingDeeper] = useState(false);
   const [deeperRoundNotice, setDeeperRoundNotice] = useState<string | null>(null);
@@ -76,6 +100,12 @@ export default function App() {
 
   // Persistent data state
   const [library, setLibrary] = useState<LibraryVideo[]>([]);
+  const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>([]);
+  const [favorites, setFavorites] = useState<FavoriteItem[]>([]);
+  const favoritesRef = useRef<FavoriteItem[]>([]);
+  favoritesRef.current = favorites;
+  const [libraryInitialFilter, setLibraryInitialFilter] = useState<LibraryFilter>('all');
+  const [loadingNextWatchId, setLoadingNextWatchId] = useState<string | null>(null);
   const [isLibraryLoading, setIsLibraryLoading] = useState(true);
   const [downloads, setDownloads] = useState<DownloadJob[]>([]);
   const [tokenStats, setTokenStats] = useState<TokenStats | null>(null);
@@ -114,7 +144,7 @@ export default function App() {
     downloadUrl: string;
   } | null>(null);
   const [episodeModalVideo, setEpisodeModalVideo] = useState<VideoSearchResult | null>(null);
-  const [previewVideo, setPreviewVideo] = useState<VideoSearchResult | null>(null);
+  const [watchContext, setWatchContext] = useState<WatchPlaybackContext | null>(null);
   const [isDirectModalOpen, setIsDirectModalOpen] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
 
@@ -133,8 +163,14 @@ export default function App() {
 
   const refreshLibrary = useCallback(async () => {
     try {
-      const items = await apiFetchLibrary();
+      const [items, history, favs] = await Promise.all([
+        apiFetchLibrary(),
+        apiFetchWatchHistory().catch(() => [] as WatchHistoryItem[]),
+        apiFetchFavorites().catch(() => [] as FavoriteItem[]),
+      ]);
       setLibrary(items);
+      setWatchHistory(history);
+      setFavorites(favs);
     } catch {
       // Ignore transient refresh failure
     } finally {
@@ -693,6 +729,196 @@ export default function App() {
     [],
   );
 
+  const handleSaveWatchHistory = useCallback(
+    (payload: WatchHistoryUpsertPayload, options?: { keepalive?: boolean }) => {
+      setWatchHistory((prev) => upsertWatchHistoryItem(prev, payload).items);
+      void apiUpsertWatchHistory(payload, options)
+        .then((res) => {
+          if (Array.isArray(res.items)) {
+            setWatchHistory(res.items);
+          }
+        })
+        .catch(() => {
+          // Keep optimistic local state on transient network error
+        });
+    },
+    [],
+  );
+
+  const handleRemoveWatchHistory = useCallback(
+    (id: string) => {
+      setWatchHistory((prev) => removeWatchHistoryItem(prev, id));
+      void apiDeleteWatchHistory(id).catch(() => {});
+      showNotice('Убрано из «Продолжить просмотр»');
+    },
+    [showNotice],
+  );
+
+  const handleToggleFavorite = useCallback(
+    (payload: FavoriteUpsertPayload) => {
+      const res = toggleFavoriteItem(favoritesRef.current, payload);
+      favoritesRef.current = res.items;
+      setFavorites(res.items);
+
+      if (res.added) {
+        showNotice(`«${payload.title}» добавлено в «Избранное»`);
+        void apiAddFavorite(payload)
+          .then((apiRes) => {
+            if (Array.isArray(apiRes.items)) {
+              favoritesRef.current = apiRes.items;
+              setFavorites(apiRes.items);
+            }
+          })
+          .catch(() => {});
+      } else {
+        showNotice(`«${payload.title}» убрано из «Избранного»`);
+        void apiRemoveFavorite(res.item.id)
+          .then((apiRes) => {
+            if (Array.isArray(apiRes.items)) {
+              favoritesRef.current = apiRes.items;
+              setFavorites(apiRes.items);
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [showNotice],
+  );
+
+  const handleOpenLibraryWithFilter = useCallback((filter: LibraryFilter = 'all') => {
+    setLibraryInitialFilter(filter);
+    setActiveTab('library');
+  }, []);
+
+  const handlePreviewSearchVideo = useCallback(
+    (video: VideoSearchResult) => {
+      const expectedId = buildWatchHistoryId({
+        seriesUrl: video.hasEpisodes ? video.url : undefined,
+        activeUrl: video.url,
+      });
+      const existing = watchHistory.find((entry) => entry.id === expectedId);
+      const epNum = extractEpisodeNumberFromTitle(video.title);
+      const resumeSec =
+        existing && !existing.completed && existing.watchedSeconds > 5
+          ? existing.watchedSeconds
+          : 0;
+
+      setWatchContext({
+        video,
+        seriesUrl: video.hasEpisodes ? video.url : undefined,
+        seriesTitle: video.hasEpisodes ? video.title : undefined,
+        seriesPoster: video.thumbnail,
+        totalEpisodes: video.episodesCount,
+        episodeNumber: epNum,
+        initialWatchedSeconds: resumeSec,
+      });
+    },
+    [watchHistory],
+  );
+
+  const handleResumeWatchItem = useCallback((item: WatchHistoryItem) => {
+    const resumeSec = !item.completed && item.watchedSeconds > 5 ? item.watchedSeconds : 0;
+    setWatchContext({
+      video: {
+        id: item.id,
+        title: item.activeTitle || item.title,
+        url: item.activeUrl,
+        platform: item.platform,
+        channel: item.channel,
+        duration: item.durationSeconds > 0 ? '' : '—',
+        durationSeconds: item.durationSeconds || undefined,
+        thumbnail: item.thumbnail,
+        episodesCount: item.totalEpisodes,
+        hasEpisodes: Boolean(item.seriesUrl),
+        downloadableHint: 'extractor',
+      },
+      seriesUrl: item.seriesUrl,
+      seriesTitle: item.title,
+      seriesPoster: item.thumbnail,
+      totalEpisodes: item.totalEpisodes,
+      episodeNumber: item.activeEpisodeNumber,
+      episodeTitle: item.activeEpisodeTitle,
+      initialWatchedSeconds: resumeSec,
+    });
+  }, []);
+
+  const handleOpenWatchEpisodes = useCallback((item: WatchHistoryItem) => {
+    if (!item.seriesUrl) return;
+    setEpisodeModalVideo({
+      id: item.id,
+      title: item.title,
+      url: item.seriesUrl,
+      platform: item.platform,
+      channel: item.channel,
+      duration: '—',
+      thumbnail: item.thumbnail,
+      episodesCount: item.totalEpisodes,
+      hasEpisodes: true,
+      downloadableHint: 'extractor',
+    });
+  }, []);
+
+  const handleWatchNextEpisode = useCallback(
+    async (item: WatchHistoryItem) => {
+      if (!item.seriesUrl) {
+        handleResumeWatchItem(item);
+        return;
+      }
+      setLoadingNextWatchId(item.id);
+      try {
+        const res = await apiFetchEpisodes(item.seriesUrl);
+        const { next } = findEpisodeNeighbors(
+          res.episodes,
+          item.activeEpisodeNumber,
+          item.activeUrl,
+        );
+        const targetEp = next ?? res.episodes[0];
+        if (!targetEp) {
+          handleResumeWatchItem(item);
+          return;
+        }
+        const epLabel =
+          targetEp.title && targetEp.title !== `Серия ${targetEp.number}`
+            ? `${res.title || item.title} — Серия ${targetEp.number} (${targetEp.title})`
+            : `${res.title || item.title} — Серия ${targetEp.number}`;
+        const savedEp = getSavedEpisodeProgress(item, targetEp.downloadUrl, targetEp.number);
+        const savedStart =
+          savedEp && savedEp.watchedSeconds > 5 && !savedEp.completed
+            ? savedEp.watchedSeconds
+            : 0;
+
+        setWatchContext({
+          video: {
+            id: `${item.id}_ep${targetEp.number}`,
+            title: epLabel,
+            url: targetEp.downloadUrl,
+            platform: item.platform,
+            channel: item.channel,
+            duration: targetEp.duration,
+            durationSeconds: targetEp.durationSeconds,
+            thumbnail: targetEp.thumbnail || res.poster || item.thumbnail,
+            hasEpisodes: false,
+            downloadableHint: 'extractor',
+          },
+          seriesUrl: item.seriesUrl,
+          seriesTitle: res.title || item.title,
+          seriesPoster: res.poster || item.thumbnail,
+          totalEpisodes: res.episodes.length || item.totalEpisodes,
+          episodes: res.episodes,
+          episodeNumber: targetEp.number,
+          episodeTitle: targetEp.title,
+          initialWatchedSeconds: savedStart,
+        });
+      } catch {
+        showNotice('Не удалось загрузить следующую серию — открываем список серий', 'error');
+        handleOpenWatchEpisodes(item);
+      } finally {
+        setLoadingNextWatchId(null);
+      }
+    },
+    [handleResumeWatchItem, handleOpenWatchEpisodes, showNotice],
+  );
+
   const handleClearCache = useCallback(async () => {
     const cleared = await apiClearSearchCache();
     await refreshStats();
@@ -702,13 +928,17 @@ export default function App() {
   const activeDownloadsCount = downloads.filter(
     (j) => j.status === 'queued' || j.status === 'extracting' || j.status === 'downloading',
   ).length;
+  const totalMediaCount = watchHistory.length + favorites.length + library.length;
 
   return (
     <div className="flex min-h-screen flex-col bg-[#F8F9FB] text-slate-900 transition-colors duration-200 dark:bg-[#0B0F17] dark:text-slate-100">
       <TopBar
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
-        libraryCount={library.length}
+        onSelectTab={(tab) => {
+          if (tab === 'library') setLibraryInitialFilter('all');
+          setActiveTab(tab);
+        }}
+        libraryCount={totalMediaCount}
         activeDownloadsCount={activeDownloadsCount}
         onOpenDirectUrl={() => setIsDirectModalOpen(true)}
         theme={theme}
@@ -759,11 +989,20 @@ export default function App() {
             onSearch={handleSearch}
             onSearchDeeper={() => void handleSearchDeeper()}
             library={library}
+            watchHistory={watchHistory}
+            favorites={favorites}
+            loadingNextWatchId={loadingNextWatchId}
             downloads={downloads}
             onDownloadVideo={handleDownloadSearchResult}
             onOpenEpisodes={setEpisodeModalVideo}
-            onPreviewVideo={setPreviewVideo}
+            onPreviewVideo={handlePreviewSearchVideo}
             onWatchVideo={(v) => void handleWatchLibraryVideo(v)}
+            onResumeWatch={handleResumeWatchItem}
+            onWatchNextEpisode={(item) => void handleWatchNextEpisode(item)}
+            onOpenWatchEpisodes={handleOpenWatchEpisodes}
+            onRemoveWatchHistory={handleRemoveWatchHistory}
+            onToggleFavorite={handleToggleFavorite}
+            onGoToLibrary={(initialFilter) => handleOpenLibraryWithFilter(initialFilter ?? 'all')}
             onOpenDirectUrl={() => setIsDirectModalOpen(true)}
           />
         )}
@@ -771,6 +1010,12 @@ export default function App() {
         {activeTab === 'library' && (
           <LibraryView
             videos={library}
+            watchHistory={watchHistory}
+            favorites={favorites}
+            downloads={downloads}
+            quality={quality}
+            initialFilter={libraryInitialFilter}
+            loadingNextWatchId={loadingNextWatchId}
             isLoading={isLibraryLoading}
             googleUserEmail={googleUserEmail}
             isGoogleSigningIn={isGoogleSigningIn}
@@ -781,7 +1026,15 @@ export default function App() {
             onOffloadToDrive={(id, removeLocal) => void handleOffloadToDrive(id, removeLocal)}
             onRestoreFromDrive={(id) => void handleRestoreFromDrive(id)}
             onWatch={(v) => void handleWatchLibraryVideo(v)}
+            onPreviewVideo={handlePreviewSearchVideo}
+            onDownloadVideo={handleDownloadSearchResult}
+            onOpenEpisodes={setEpisodeModalVideo}
             onDelete={(id, removeDrive) => void handleDeleteLibraryVideo(id, removeDrive)}
+            onResumeWatch={handleResumeWatchItem}
+            onWatchNextEpisode={(item) => void handleWatchNextEpisode(item)}
+            onOpenWatchEpisodes={handleOpenWatchEpisodes}
+            onRemoveWatchHistory={handleRemoveWatchHistory}
+            onToggleFavorite={handleToggleFavorite}
             onGoToSearch={() => setActiveTab('search')}
             onOpenDirectUrl={() => setIsDirectModalOpen(true)}
           />
@@ -827,7 +1080,7 @@ export default function App() {
               onClick={() => setActiveTab('library')}
               className="hover:text-slate-900 dark:hover:text-slate-100"
             >
-              Медиатека ({library.length})
+              Медиатека ({totalMediaCount})
             </button>
           </div>
         </div>
@@ -850,21 +1103,36 @@ export default function App() {
         onQualityChange={setQuality}
         library={library}
         downloads={downloads}
+        watchHistory={watchHistory}
+        isFavorite={Boolean(episodeModalVideo && isUrlFavorited(favorites, episodeModalVideo.url))}
+        onToggleFavorite={handleToggleFavorite}
         onClose={() => setEpisodeModalVideo(null)}
         onDownloadEpisode={handleDownloadSearchResult}
-        onPreviewEpisode={(epVideo) => setPreviewVideo(epVideo)}
+        onWatchEpisode={(ctx) => {
+          setEpisodeModalVideo(null);
+          setWatchContext(ctx);
+        }}
         onWatchVideo={(v) => void handleWatchLibraryVideo(v)}
       />
 
       <VideoPreviewModal
-        video={previewVideo}
+        context={watchContext}
         quality={quality}
+        onQualityChange={setQuality}
         library={library}
         downloads={downloads}
-        onClose={() => setPreviewVideo(null)}
+        watchHistory={watchHistory}
+        isFavorite={Boolean(
+          watchContext &&
+            isUrlFavorited(favorites, watchContext.seriesUrl || watchContext.video.url),
+        )}
+        onToggleFavorite={handleToggleFavorite}
+        onClose={() => setWatchContext(null)}
         onDownload={handleDownloadSearchResult}
         onWatchLibraryVideo={(v) => void handleWatchLibraryVideo(v)}
         onOpenEpisodes={setEpisodeModalVideo}
+        onSelectContext={(next) => setWatchContext(next)}
+        onSaveWatchHistory={handleSaveWatchHistory}
       />
 
       <DirectUrlModal

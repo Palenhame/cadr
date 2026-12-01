@@ -115,6 +115,17 @@ export interface PreviewInfo {
   durationLabel?: string;
   thumbnail?: string;
   sourceUrl: string;
+  activeQualityId?: string;
+  activeQualityHeight?: number;
+  qualities?: PreviewQualityOption[];
+}
+
+export interface PreviewQualityOption {
+  id: string;
+  label: string;
+  height?: number;
+  kind: 'mp4' | 'hls';
+  mediaUrl: string;
 }
 
 export interface SearchUsage {
@@ -191,6 +202,95 @@ export interface LibraryVideo {
   driveFileName?: string;
   driveWebViewLink?: string;
   uploadedToDriveAt?: string;
+}
+
+export type WatchItemKind = 'series' | 'movie';
+
+export interface EpisodeProgressRecord {
+  episodeNumber: number;
+  episodeTitle?: string;
+  episodeUrl: string;
+  watchedSeconds: number;
+  durationSeconds: number;
+  completed?: boolean;
+  updatedAt: string;
+}
+
+export interface WatchHistoryItem {
+  id: string;
+  kind: WatchItemKind;
+  title: string;
+  platform: VideoPlatform;
+  channel: string;
+  thumbnail?: string;
+  seriesUrl?: string;
+  totalEpisodes?: number;
+  activeUrl: string;
+  activeTitle: string;
+  activeEpisodeNumber?: number;
+  activeEpisodeTitle?: string;
+  watchedSeconds: number;
+  durationSeconds: number;
+  completed?: boolean;
+  episodeProgress?: Record<string, EpisodeProgressRecord>;
+  pinnedAt: string;
+  updatedAt: string;
+}
+
+export interface WatchHistoryUpsertPayload {
+  id?: string;
+  kind?: WatchItemKind;
+  title: string;
+  platform: VideoPlatform;
+  channel?: string;
+  thumbnail?: string;
+  seriesUrl?: string;
+  totalEpisodes?: number;
+  activeUrl: string;
+  activeTitle?: string;
+  activeEpisodeNumber?: number;
+  activeEpisodeTitle?: string;
+  watchedSeconds: number;
+  durationSeconds?: number;
+}
+
+export interface WatchPlaybackContext {
+  video: VideoSearchResult;
+  seriesUrl?: string;
+  seriesTitle?: string;
+  seriesPoster?: string;
+  totalEpisodes?: number;
+  episodes?: EpisodeItem[];
+  episodeNumber?: number;
+  episodeTitle?: string;
+  initialWatchedSeconds?: number;
+}
+
+export interface FavoriteItem {
+  id: string;
+  title: string;
+  url: string;
+  platform: VideoPlatform;
+  channel: string;
+  duration: string;
+  durationSeconds?: number;
+  thumbnail?: string;
+  hasEpisodes?: boolean;
+  episodesCount?: number;
+  addedAt: string;
+}
+
+export interface FavoriteUpsertPayload {
+  id?: string;
+  title: string;
+  url: string;
+  platform: VideoPlatform;
+  channel?: string;
+  duration?: string;
+  durationSeconds?: number;
+  thumbnail?: string;
+  hasEpisodes?: boolean;
+  episodesCount?: number;
 }
 
 export type DriveOffloadStatus = 'uploading' | 'completed' | 'error';

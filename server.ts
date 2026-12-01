@@ -5,7 +5,14 @@ import fsPromises from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
-import type { EconomyMode, SearchScope, VideoQuality } from './src/shared/types.ts';
+import type {
+  EconomyMode,
+  SearchScope,
+  VideoPlatform,
+  VideoQuality,
+  WatchItemKind,
+} from './src/shared/types.ts';
+import { detectPlatform, isSafeHttpUrl } from './src/shared/videoUtils.ts';
 import { fetchReleaseEpisodes } from './server/episodes.ts';
 import { searchVideosWithAI } from './server/geminiSearch.ts';
 import { getGigaChatConfig } from './server/gigachatSearch.ts';
@@ -28,18 +35,26 @@ import {
 } from './server/preview.ts';
 import {
   assertSafeExternalUrl,
+  isValidFavoriteId,
   isValidSafeId,
+  isValidWatchHistoryId,
   resolveSafeVideoPath,
   safeFetch,
 } from './server/security.ts';
 import {
   clearSearchCache,
+  deleteFavoriteEntry,
   deleteLibraryVideo,
+  deleteWatchHistoryEntry,
   ensureStorageDirs,
+  getFavorites,
   getLibraryVideoById,
   getLibraryVideos,
   getTokenStats,
+  getWatchHistory,
   updateLibraryVideoProgress,
+  upsertFavoriteEntry,
+  upsertWatchHistoryEntry,
   VIDEOS_DIR,
 } from './server/storage.ts';
 import {
@@ -228,13 +243,17 @@ async function startServer() {
       return;
     }
 
+    const rawQuality = typeof req.query.quality === 'string' ? req.query.quality.trim() : '';
+    const requestedQuality: VideoQuality =
+      rawQuality === '480p' || rawQuality === '720p' ? rawQuality : 'best';
+
     const controller = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) controller.abort();
     });
 
     try {
-      const info = await resolvePreviewSession(rawUrl, controller.signal);
+      const info = await resolvePreviewSession(rawUrl, controller.signal, requestedQuality);
       res.json(info);
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -251,19 +270,26 @@ async function startServer() {
       return;
     }
 
+    const variantKey = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const selectedVariant =
+      variantKey && session.variants?.[variantKey] ? session.variants[variantKey] : undefined;
+    const activeStreamUrl = selectedVariant?.streamUrl ?? session.streamUrl;
+    const activeKind = selectedVariant?.kind ?? session.kind;
+
     const controller = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) controller.abort();
     });
 
     try {
+      await assertSafeExternalUrl(activeStreamUrl);
       const baseHeaders: Record<string, string> = {};
       if (session.referer) {
         baseHeaders.Referer = session.referer;
       }
 
-      if (session.kind === 'hls') {
-        const { response, finalUrl } = await safeFetch(session.streamUrl, {
+      if (activeKind === 'hls') {
+        const { response, finalUrl } = await safeFetch(activeStreamUrl, {
           signal: controller.signal,
           timeoutMs: 14000,
           headers: baseHeaders,
@@ -298,7 +324,7 @@ async function startServer() {
         }
       }
 
-      const { response } = await safeFetch(session.streamUrl, {
+      const { response } = await safeFetch(activeStreamUrl, {
         signal: controller.signal,
         timeoutMs: 25000,
         headers: {
@@ -575,6 +601,202 @@ async function startServer() {
       return;
     }
     res.json({ ok: true });
+  });
+
+  // --- Continue Watching / Pinned Media History ---
+  app.get('/api/watch-history', async (_req, res) => {
+    const items = await getWatchHistory();
+    res.json({ items });
+  });
+
+  app.put('/api/watch-history', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const activeUrl = typeof body.activeUrl === 'string' ? body.activeUrl.trim() : '';
+    if (!activeUrl || !isSafeHttpUrl(activeUrl)) {
+      res.status(400).json({ error: 'Укажите корректную ссылку на видео' });
+      return;
+    }
+
+    const seriesUrlRaw = typeof body.seriesUrl === 'string' ? body.seriesUrl.trim() : '';
+    const seriesUrl = seriesUrlRaw && isSafeHttpUrl(seriesUrlRaw) ? seriesUrlRaw : undefined;
+    const thumbnailRaw = typeof body.thumbnail === 'string' ? body.thumbnail.trim() : '';
+    const thumbnail = thumbnailRaw && isSafeHttpUrl(thumbnailRaw) ? thumbnailRaw : undefined;
+
+    const title =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 240)
+        : 'Видео';
+    const activeTitle =
+      typeof body.activeTitle === 'string' && body.activeTitle.trim()
+        ? body.activeTitle.trim().slice(0, 240)
+        : title;
+    const activeEpisodeTitle =
+      typeof body.activeEpisodeTitle === 'string' && body.activeEpisodeTitle.trim()
+        ? body.activeEpisodeTitle.trim().slice(0, 200)
+        : undefined;
+    const channel =
+      typeof body.channel === 'string' && body.channel.trim()
+        ? body.channel.trim().slice(0, 120)
+        : undefined;
+    const watchedSeconds =
+      typeof body.watchedSeconds === 'number' && Number.isFinite(body.watchedSeconds)
+        ? Math.max(0, body.watchedSeconds)
+        : 0;
+    const durationSeconds =
+      typeof body.durationSeconds === 'number' && Number.isFinite(body.durationSeconds)
+        ? Math.max(0, body.durationSeconds)
+        : undefined;
+    const totalEpisodes =
+      typeof body.totalEpisodes === 'number' &&
+      Number.isFinite(body.totalEpisodes) &&
+      body.totalEpisodes > 0
+        ? Math.floor(body.totalEpisodes)
+        : undefined;
+    const activeEpisodeNumber =
+      typeof body.activeEpisodeNumber === 'number' &&
+      Number.isFinite(body.activeEpisodeNumber) &&
+      body.activeEpisodeNumber > 0
+        ? Math.floor(body.activeEpisodeNumber)
+        : undefined;
+    const kind: WatchItemKind | undefined =
+      body.kind === 'series' || body.kind === 'movie' ? body.kind : undefined;
+    const VALID_PLATFORMS = new Set<VideoPlatform>([
+      'vk',
+      'rutube',
+      'youtube',
+      'anilibria',
+      'animevost',
+      'animego',
+      'anime365',
+      'anime',
+      'dailymotion',
+      'peertube',
+      'mailru',
+      'archive',
+      'web',
+    ]);
+    const rawPlatform = typeof body.platform === 'string' ? body.platform.trim().toLowerCase() : '';
+    const platform: VideoPlatform = VALID_PLATFORMS.has(rawPlatform as VideoPlatform)
+      ? (rawPlatform as VideoPlatform)
+      : detectPlatform(seriesUrl || activeUrl);
+    const id =
+      typeof body.id === 'string' && isValidWatchHistoryId(body.id) ? body.id : undefined;
+
+    const saved = await upsertWatchHistoryEntry({
+      id,
+      kind,
+      title,
+      platform,
+      channel,
+      thumbnail,
+      seriesUrl,
+      totalEpisodes,
+      activeUrl,
+      activeTitle,
+      activeEpisodeNumber,
+      activeEpisodeTitle,
+      watchedSeconds,
+      durationSeconds,
+    });
+    res.json(saved);
+  });
+
+  app.delete('/api/watch-history/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidWatchHistoryId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор записи' });
+      return;
+    }
+    await deleteWatchHistoryEntry(id);
+    res.json({ ok: true });
+  });
+
+  // --- Favorites (persistent across reloads) ---
+  app.get('/api/favorites', async (_req, res) => {
+    const items = await getFavorites();
+    res.json({ items });
+  });
+
+  app.post('/api/favorites', async (req, res) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const url = typeof body.url === 'string' ? body.url.trim() : '';
+    if (!url || !isSafeHttpUrl(url)) {
+      res.status(400).json({ error: 'Укажите корректную ссылку на видео' });
+      return;
+    }
+
+    const VALID_PLATFORMS = new Set<VideoPlatform>([
+      'vk',
+      'rutube',
+      'youtube',
+      'anilibria',
+      'animevost',
+      'animego',
+      'anime365',
+      'anime',
+      'dailymotion',
+      'peertube',
+      'mailru',
+      'archive',
+      'web',
+    ]);
+    const rawPlatform = typeof body.platform === 'string' ? body.platform.trim().toLowerCase() : '';
+    const platform: VideoPlatform = VALID_PLATFORMS.has(rawPlatform as VideoPlatform)
+      ? (rawPlatform as VideoPlatform)
+      : detectPlatform(url);
+
+    const title =
+      typeof body.title === 'string' && body.title.trim()
+        ? body.title.trim().slice(0, 240)
+        : 'Видео';
+    const channel =
+      typeof body.channel === 'string' && body.channel.trim()
+        ? body.channel.trim().slice(0, 120)
+        : '';
+    const duration =
+      typeof body.duration === 'string' && body.duration.trim()
+        ? body.duration.trim().slice(0, 32)
+        : '—';
+    const durationSeconds =
+      typeof body.durationSeconds === 'number' &&
+      Number.isFinite(body.durationSeconds) &&
+      body.durationSeconds > 0
+        ? Math.floor(body.durationSeconds)
+        : undefined;
+    const thumbnailRaw = typeof body.thumbnail === 'string' ? body.thumbnail.trim() : '';
+    const thumbnail = thumbnailRaw && isSafeHttpUrl(thumbnailRaw) ? thumbnailRaw : undefined;
+    const hasEpisodes = typeof body.hasEpisodes === 'boolean' ? body.hasEpisodes : undefined;
+    const episodesCount =
+      typeof body.episodesCount === 'number' &&
+      Number.isFinite(body.episodesCount) &&
+      body.episodesCount > 0
+        ? Math.floor(body.episodesCount)
+        : undefined;
+    const id = typeof body.id === 'string' && isValidFavoriteId(body.id) ? body.id : undefined;
+
+    const saved = await upsertFavoriteEntry({
+      id,
+      title,
+      url,
+      platform,
+      channel,
+      duration,
+      durationSeconds,
+      thumbnail,
+      hasEpisodes,
+      episodesCount,
+    });
+    res.json(saved);
+  });
+
+  app.delete('/api/favorites/:id', async (req, res) => {
+    const { id } = req.params;
+    if (!isValidFavoriteId(id)) {
+      res.status(400).json({ error: 'Некорректный идентификатор избранного' });
+      return;
+    }
+    const result = await deleteFavoriteEntry(id);
+    res.json({ ok: true, items: result.items });
   });
 
   // --- Google Drive Offloading & Ad-Free Cloud Streaming ---

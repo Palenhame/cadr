@@ -227,6 +227,14 @@ export function isValidSafeId(id: string): boolean {
   return /^[a-f0-9-]{8,64}$/i.test(id);
 }
 
+export function isValidWatchHistoryId(id: string): boolean {
+  return /^wh_[a-f0-9]{12,32}$/i.test(id);
+}
+
+export function isValidFavoriteId(id: string): boolean {
+  return /^fav_[a-f0-9]{12,32}$/i.test(id);
+}
+
 export function resolveSafeVideoPath(baseDir: string, fileName: string): string {
   if (!/^[a-zA-Z0-9._-]+$/.test(fileName) || fileName.includes('..')) {
     throw new Error('Недопустимое имя файла');

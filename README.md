@@ -12,7 +12,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Приложение открывается на `http://localhost:3000`. Прямой поиск доступен без API-ключей. Для глубокого поиска через GigaChat укажите `GIGACHAT_AUTH_KEY` и `GIGACHAT_SCOPE`. Репозиторий включает сертификаты Минцифры. Путь к другому PEM-файлу можно указать в `GIGACHAT_CA_FILE`. Сертификаты доступны в [документации GigaChat](https://developers.sber.ru/docs/ru/gigachat/certificates). Для режимов Gemini заполните `GEMINI_API_KEY`.
+Приложение открывается на `http://localhost:3000`. Прямой поиск доступен без API-ключей. Для глубокого поиска через GigaChat укажите `GIGACHAT_AUTH_KEY`, `GIGACHAT_SCOPE` и путь к PEM-файлу сертификатов в `GIGACHAT_CA_FILE`. Сертификаты можно взять из [документации GigaChat](https://developers.sber.ru/docs/ru/gigachat/certificates). Для режимов Gemini заполните `GEMINI_API_KEY`.
 
 ## Сборка и проверки
 

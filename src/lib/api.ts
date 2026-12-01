@@ -2,6 +2,8 @@ import type {
   DownloadJob,
   EconomyMode,
   EpisodesResponse,
+  FavoriteItem,
+  FavoriteUpsertPayload,
   LibraryVideo,
   PreviewInfo,
   SearchProgressEvent,
@@ -9,6 +11,8 @@ import type {
   SearchScope,
   TokenStats,
   VideoQuality,
+  WatchHistoryItem,
+  WatchHistoryUpsertPayload,
 } from '../shared/types';
 
 async function handleJson<T>(res: Response): Promise<T> {
@@ -127,10 +131,14 @@ export async function apiFetchEpisodes(url: string): Promise<EpisodesResponse> {
 export async function apiResolvePreview(
   url: string,
   signal?: AbortSignal,
+  quality: VideoQuality = 'best',
 ): Promise<PreviewInfo> {
-  const res = await fetch(`/api/preview/resolve?url=${encodeURIComponent(url)}`, {
-    signal,
-  });
+  const res = await fetch(
+    `/api/preview/resolve?url=${encodeURIComponent(url)}&quality=${encodeURIComponent(quality)}`,
+    {
+      signal,
+    },
+  );
   return handleJson<PreviewInfo>(res);
 }
 
@@ -200,6 +208,58 @@ export async function apiDeleteLibraryVideo(
     headers,
   });
   await handleJson<{ ok: boolean }>(res);
+}
+
+export async function apiFetchWatchHistory(): Promise<WatchHistoryItem[]> {
+  const res = await fetch('/api/watch-history');
+  const data = await handleJson<{ items: WatchHistoryItem[] }>(res);
+  return data.items;
+}
+
+export async function apiUpsertWatchHistory(
+  payload: WatchHistoryUpsertPayload,
+  options?: { keepalive?: boolean },
+): Promise<{ item: WatchHistoryItem; items: WatchHistoryItem[] }> {
+  const res = await fetch('/api/watch-history', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    keepalive: options?.keepalive,
+  });
+  return handleJson<{ item: WatchHistoryItem; items: WatchHistoryItem[] }>(res);
+}
+
+export async function apiDeleteWatchHistory(id: string): Promise<void> {
+  const res = await fetch(`/api/watch-history/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  await handleJson<{ ok: boolean }>(res);
+}
+
+export async function apiFetchFavorites(): Promise<FavoriteItem[]> {
+  const res = await fetch('/api/favorites');
+  const data = await handleJson<{ items: FavoriteItem[] }>(res);
+  return data.items;
+}
+
+export async function apiAddFavorite(
+  payload: FavoriteUpsertPayload,
+): Promise<{ item: FavoriteItem; items: FavoriteItem[] }> {
+  const res = await fetch('/api/favorites', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  return handleJson<{ item: FavoriteItem; items: FavoriteItem[] }>(res);
+}
+
+export async function apiRemoveFavorite(
+  id: string,
+): Promise<{ ok: boolean; items: FavoriteItem[] }> {
+  const res = await fetch(`/api/favorites/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  return handleJson<{ ok: boolean; items: FavoriteItem[] }>(res);
 }
 
 export async function apiFetchDriveOffloads(): Promise<

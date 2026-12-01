@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import tls from 'node:tls';
+import { fileURLToPath } from 'node:url';
 import type {
   DeepSearchAnalysis,
   MediaContentType,
@@ -42,13 +43,15 @@ const GIGACHAT_API_PORT = 443;
 const GIGACHAT_CHAT_PATH = '/v1/chat/completions';
 const GIGACHAT_MODEL = 'GigaChat-2';
 
-const DEFAULT_GIGACHAT_CA_FILE = path.resolve('certs/russian_trusted_ca_bundle.pem');
+const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+const bundledCaFile = path.join(moduleDir, 'certs', 'russian_trusted_ca_bundle.pem');
+const sourceCaFile = path.join(moduleDir, '..', 'certs', 'russian_trusted_ca_bundle.pem');
 
 export function resolveGigaChatCaBundle(
   envCaFile: string | undefined = process.env.GIGACHAT_CA_FILE,
 ): string[] | undefined {
   const explicitPath = envCaFile?.trim();
-  const targetPath = explicitPath || (existsSync(DEFAULT_GIGACHAT_CA_FILE) ? DEFAULT_GIGACHAT_CA_FILE : '');
+  const targetPath = explicitPath || [bundledCaFile, sourceCaFile].find((file) => existsSync(file));
   if (!targetPath) return undefined;
   return [...tls.rootCertificates, readFileSync(targetPath, 'utf8')];
 }

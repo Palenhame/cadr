@@ -156,7 +156,7 @@ export function DirectUrlModal({
                 onChange={(e) => setQuality(e.target.value as VideoQuality)}
                 className="min-h-[42px] w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-sm font-medium text-slate-900 focus:border-[#2563EB] focus:outline-none dark:border-slate-700 dark:bg-[#0F172A] dark:text-slate-100"
               >
-                <option value="best">Максимальное (до 1080p)</option>
+                <option value="best">Максимальное (без ограничений)</option>
                 <option value="720p">720p HD</option>
                 <option value="480p">480p (меньше вес)</option>
               </select>

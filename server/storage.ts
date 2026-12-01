@@ -2,16 +2,30 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import type {
+  FavoriteItem,
+  FavoriteUpsertPayload,
   LibraryVideo,
   SearchHistoryEntry,
   SearchResponse,
   TokenStats,
+  WatchHistoryItem,
+  WatchHistoryUpsertPayload,
 } from '../src/shared/types.ts';
+import {
+  removeFavoriteItem,
+  upsertFavoriteItem,
+} from '../src/shared/favorites.ts';
+import {
+  removeWatchHistoryItem,
+  upsertWatchHistoryItem,
+} from '../src/shared/watchHistory.ts';
 import { resolveSafeVideoPath } from './security.ts';
 
 export const DATA_DIR = path.resolve(process.env.KADR_DATA_DIR || 'data');
 export const VIDEOS_DIR = path.join(DATA_DIR, 'videos');
 const LIBRARY_FILE = path.join(DATA_DIR, 'library.json');
+const WATCH_HISTORY_FILE = path.join(DATA_DIR, 'watch_history.json');
+const FAVORITES_FILE = path.join(DATA_DIR, 'favorites.json');
 const CACHE_FILE = path.join(DATA_DIR, 'cache.json');
 const STATS_FILE = path.join(DATA_DIR, 'stats.json');
 
@@ -156,6 +170,74 @@ export async function deleteLibraryVideo(id: string): Promise<boolean> {
     const remaining = videos.filter((v) => v.id !== id);
     await writeJsonFile(LIBRARY_FILE, remaining);
     return true;
+  });
+}
+
+// --- Continue Watching / Watch History ---
+
+export async function getWatchHistory(): Promise<WatchHistoryItem[]> {
+  await ensureStorageDirs();
+  const items = await readJsonFile<WatchHistoryItem[]>(WATCH_HISTORY_FILE, []);
+  if (!Array.isArray(items)) return [];
+  return [...items].sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),
+  );
+}
+
+export async function upsertWatchHistoryEntry(
+  payload: WatchHistoryUpsertPayload,
+): Promise<{ item: WatchHistoryItem; items: WatchHistoryItem[] }> {
+  return serializeWrite(async () => {
+    const existing = await readJsonFile<WatchHistoryItem[]>(WATCH_HISTORY_FILE, []);
+    const safeList = Array.isArray(existing) ? existing : [];
+    const result = upsertWatchHistoryItem(safeList, payload);
+    await writeJsonFile(WATCH_HISTORY_FILE, result.items);
+    return result;
+  });
+}
+
+export async function deleteWatchHistoryEntry(id: string): Promise<boolean> {
+  return serializeWrite(async () => {
+    const existing = await readJsonFile<WatchHistoryItem[]>(WATCH_HISTORY_FILE, []);
+    const safeList = Array.isArray(existing) ? existing : [];
+    const next = removeWatchHistoryItem(safeList, id);
+    if (next.length === safeList.length) return false;
+    await writeJsonFile(WATCH_HISTORY_FILE, next);
+    return true;
+  });
+}
+
+// --- Favorites ---
+
+export async function getFavorites(): Promise<FavoriteItem[]> {
+  await ensureStorageDirs();
+  const items = await readJsonFile<FavoriteItem[]>(FAVORITES_FILE, []);
+  if (!Array.isArray(items)) return [];
+  return [...items].sort(
+    (a, b) => new Date(b.addedAt).getTime() - new Date(a.addedAt).getTime(),
+  );
+}
+
+export async function upsertFavoriteEntry(
+  payload: FavoriteUpsertPayload,
+): Promise<{ item: FavoriteItem; items: FavoriteItem[] }> {
+  return serializeWrite(async () => {
+    const existing = await readJsonFile<FavoriteItem[]>(FAVORITES_FILE, []);
+    const safeList = Array.isArray(existing) ? existing : [];
+    const result = upsertFavoriteItem(safeList, payload);
+    await writeJsonFile(FAVORITES_FILE, result.items);
+    return result;
+  });
+}
+
+export async function deleteFavoriteEntry(id: string): Promise<{ removed: boolean; items: FavoriteItem[] }> {
+  return serializeWrite(async () => {
+    const existing = await readJsonFile<FavoriteItem[]>(FAVORITES_FILE, []);
+    const safeList = Array.isArray(existing) ? existing : [];
+    const next = removeFavoriteItem(safeList, id);
+    if (next.length === safeList.length) return { removed: false, items: safeList };
+    await writeJsonFile(FAVORITES_FILE, next);
+    return { removed: true, items: next };
   });
 }
 

@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
-import type { PreviewInfo } from '../src/shared/types.ts';
+import type { PreviewInfo, PreviewQualityOption, VideoQuality } from '../src/shared/types.ts';
+import { formatResolutionHeight } from '../src/shared/streamQuality.ts';
 import {
   detectPlatform,
   extractArchiveOrgId,
@@ -17,11 +18,20 @@ import { assertSafeExternalUrl } from './security.ts';
 import { fetchAndSmartParsePage } from './smartWebParser.ts';
 import { extractStreamForUrl } from './videoDownloader.ts';
 
+export interface PreviewSessionVariant {
+  id: string;
+  streamUrl: string;
+  kind: 'mp4' | 'hls';
+  height?: number;
+  label: string;
+}
+
 export interface PreviewSession {
   token: string;
   streamUrl: string;
   kind: 'mp4' | 'hls';
   referer?: string;
+  variants?: Record<string, PreviewSessionVariant>;
   createdAt: number;
 }
 
@@ -159,6 +169,7 @@ function cleanErrorMessage(err: unknown): string {
 export async function resolvePreviewSession(
   rawUrl: string,
   signal: AbortSignal,
+  requestedQuality: VideoQuality = 'best',
 ): Promise<PreviewInfo> {
   await assertSafeExternalUrl(rawUrl);
   pruneExpiredSessions();
@@ -189,23 +200,78 @@ export async function resolvePreviewSession(
   let embedUrl = buildPlatformEmbedUrl(targetUrl);
 
   try {
-    // Tier 1: Fast 480p ad-free direct stream (falls back to 720p/best automatically)
-    const extracted = await extractStreamForUrl(targetUrl, '480p', signal);
+    // Tier 1: Direct ad-free stream at requested quality (defaults to unrestricted 'best' maximum!)
+    const extracted = await extractStreamForUrl(targetUrl, requestedQuality, signal);
     await assertSafeExternalUrl(extracted.streamUrl);
 
     const token = crypto.randomBytes(16).toString('hex');
+    const sessionVariants: Record<string, PreviewSessionVariant> = {};
+    const qualityOptions: PreviewQualityOption[] = [];
+
+    if (extracted.variants && extracted.variants.length > 0) {
+      for (const variant of extracted.variants) {
+        if (!isSafeHttpUrl(variant.streamUrl)) continue;
+        sessionVariants[variant.id] = {
+          id: variant.id,
+          streamUrl: variant.streamUrl,
+          kind: variant.kind,
+          height: variant.height,
+          label: variant.label,
+        };
+        qualityOptions.push({
+          id: variant.id,
+          label: variant.label,
+          height: variant.height,
+          kind: variant.kind,
+          mediaUrl: `/api/preview/media/${token}?q=${encodeURIComponent(variant.id)}`,
+        });
+      }
+    }
+
+    const activeVariant =
+      qualityOptions.find(
+        (opt) => sessionVariants[opt.id]?.streamUrl === extracted.streamUrl,
+      ) ?? qualityOptions[0];
+
+    const fallbackQualityId = extracted.selectedHeight
+      ? `${extracted.selectedHeight}p`
+      : undefined;
+    if (qualityOptions.length === 0 && fallbackQualityId) {
+      sessionVariants[fallbackQualityId] = {
+        id: fallbackQualityId,
+        streamUrl: extracted.streamUrl,
+        kind: extracted.kind,
+        height: extracted.selectedHeight,
+        label: formatResolutionHeight(extracted.selectedHeight),
+      };
+      qualityOptions.push({
+        id: fallbackQualityId,
+        label: formatResolutionHeight(extracted.selectedHeight),
+        height: extracted.selectedHeight,
+        kind: extracted.kind,
+        mediaUrl: `/api/preview/media/${token}?q=${encodeURIComponent(fallbackQualityId)}`,
+      });
+    }
+
     sessions.set(token, {
       token,
       streamUrl: extracted.streamUrl,
       kind: extracted.kind,
       referer: extracted.referer,
+      variants: Object.keys(sessionVariants).length > 0 ? sessionVariants : undefined,
       createdAt: Date.now(),
     });
+
+    const activeQualityId = activeVariant?.id ?? fallbackQualityId;
+    const activeQualityHeight = activeVariant?.height ?? extracted.selectedHeight;
+    const primaryMediaUrl = activeVariant
+      ? activeVariant.mediaUrl
+      : `/api/preview/media/${token}`;
 
     return {
       token,
       kind: extracted.kind,
-      mediaUrl: `/api/preview/media/${token}`,
+      mediaUrl: primaryMediaUrl,
       fallbackEmbedUrl: embedUrl,
       title: extracted.title || fallbackTitle || 'Предпросмотр видео',
       channel: extracted.channel,
@@ -214,6 +280,9 @@ export async function resolvePreviewSession(
       durationLabel: formatDuration(extracted.durationSeconds ?? fallbackDuration),
       thumbnail: extracted.thumbnail || fallbackThumb,
       sourceUrl: targetUrl,
+      activeQualityId,
+      activeQualityHeight,
+      qualities: qualityOptions.length > 0 ? qualityOptions : undefined,
     };
   } catch (directErr) {
     if (signal.aborted) {

@@ -7,14 +7,24 @@ import { fileURLToPath } from 'node:url';
 import type {
   DeepSearchAnalysis,
   MediaContentType,
+  ReleaseStatus,
+  SearchClarification,
+  SearchClarificationTurn,
   SearchProgressEvent,
+  SearchReferenceLink,
   SearchResponse,
   SearchScope,
+  SelectedTitlePick,
+  TitleSuggestionCard,
   VideoSearchResult,
 } from '../src/shared/types.ts';
 import {
   AVG_TOKENS_WITHOUT_OPTIMIZATION,
+  extractDailymotionId,
   extractHostnameLabel,
+  extractRutubeId,
+  extractRutubePlaylistId,
+  extractVkVideoIds,
   isAnimePlatform,
   platformLabel,
 } from '../src/shared/videoUtils.ts';
@@ -22,12 +32,27 @@ import {
   isAllEpisodesCollection,
   isFreeFormDescriptiveQuery,
   isIndividualEpisode,
+  stemToken,
 } from '../src/shared/searchRelevance.ts';
 import {
+  buildClarifiedQueryContext,
+  buildGigaChatDialogueMessages,
+  deriveEffectiveClarifiedReconQuery,
+  detectExplicitContentTypeOverride,
+  isBroadOrAmbiguousQuery,
+  isGenericEncyclopediaTitle,
+  parseGigaChatClarification,
+  parseGigaChatTitleSuggestions,
+} from '../src/shared/searchDiscovery.ts';
+import {
+  checkRutubePlaylistPlayable,
+  checkRutubeVideoPlayable,
   collectRawCandidatesForDeepSearch,
+  isRutubePaywallChannel,
   type RawDeepSearchBatch,
 } from './directSearch.ts';
 import {
+  enrichTitleSuggestionsWithMedia,
   researchEntityViaSearchEngine,
   searchOpenWebForMedia,
   type EntityReconResult,
@@ -41,7 +66,112 @@ const GIGACHAT_OAUTH_PATH = '/api/v2/oauth';
 const GIGACHAT_API_HOST = 'api.giga.chat';
 const GIGACHAT_API_PORT = 443;
 const GIGACHAT_CHAT_PATH = '/v1/chat/completions';
-const GIGACHAT_MODEL = 'GigaChat-2';
+
+export const DEFAULT_GIGACHAT_MODELS = [
+  'GigaChat-3-Ultra',
+  'GigaChat-2-Max',
+  'GigaChat-2-Pro',
+  'GigaChat-2',
+] as const;
+
+const MODEL_COOLDOWN_MS = 10 * 60 * 1000;
+const modelCooldownUntil = new Map<string, number>();
+
+export function getGigaChatModelChain(
+  envModel: string | undefined = process.env.GIGACHAT_MODEL,
+): string[] {
+  const preferred = envModel?.trim();
+  const raw = preferred
+    ? [preferred, ...DEFAULT_GIGACHAT_MODELS]
+    : [...DEFAULT_GIGACHAT_MODELS];
+  return Array.from(new Set(raw.filter((m) => m.length > 0)));
+}
+
+export class GigaChatHttpError extends Error {
+  status: number;
+  responseBody: string;
+  model: string;
+
+  constructor(model: string, status: number, responseBody: string) {
+    super(`HTTP ${status} (${model}): ${responseBody.slice(0, 180)}`);
+    this.name = 'GigaChatHttpError';
+    this.status = status;
+    this.responseBody = responseBody;
+    this.model = model;
+  }
+}
+
+export function isGigaChatModelFallbackableError(err: unknown): boolean {
+  if (err instanceof GigaChatHttpError) {
+    // 401 is an OAuth token issue, not a model-specific failure
+    if (err.status === 401) return false;
+    // 400/402/403/404/429/5xx -> model unavailable, quota exhausted, or transient server fault
+    if (
+      err.status === 400 ||
+      err.status === 402 ||
+      err.status === 403 ||
+      err.status === 404 ||
+      err.status === 429 ||
+      err.status >= 500
+    ) {
+      return true;
+    }
+    return false;
+  }
+  const raw = err instanceof Error ? err.message : String(err);
+  return /timeout|model.*not.*found|unsupported.*model|quota|limit/i.test(raw);
+}
+
+export async function executeWithModelFallback<T>(params: {
+  models: string[];
+  attempt: (model: string) => Promise<T>;
+  isFallbackable?: (err: unknown) => boolean;
+  cooldownMap?: Map<string, number>;
+  cooldownMs?: number;
+  now?: number;
+}): Promise<T> {
+  const models = params.models.length > 0 ? params.models : [...DEFAULT_GIGACHAT_MODELS];
+  const isFallbackable = params.isFallbackable ?? isGigaChatModelFallbackableError;
+  const cooldownMap = params.cooldownMap ?? modelCooldownUntil;
+  const cooldownMs = params.cooldownMs ?? MODEL_COOLDOWN_MS;
+  const now = params.now ?? Date.now();
+
+  const activeModels = models.filter((m) => (cooldownMap.get(m) ?? 0) <= now);
+  // If every model happens to be on cooldown, try the full chain anyway
+  const queue = activeModels.length > 0 ? activeModels : models;
+
+  let lastError: unknown;
+  for (let i = 0; i < queue.length; i += 1) {
+    const model = queue[i];
+    const hasNext = i < queue.length - 1;
+    try {
+      const result = await params.attempt(model);
+      cooldownMap.delete(model);
+      return result;
+    } catch (err) {
+      lastError = err;
+      if (hasNext && isFallbackable(err)) {
+        // Put quota/not-found/forbidden models on temporary cooldown so subsequent stages skip them fast
+        const shouldCooldown =
+          !(err instanceof GigaChatHttpError) ||
+          err.status === 402 ||
+          err.status === 403 ||
+          err.status === 404 ||
+          err.status === 429 ||
+          (err.status === 400 && /model|not found|unsupported/i.test(err.responseBody));
+        if (shouldCooldown) {
+          cooldownMap.set(model, now + cooldownMs);
+        }
+        console.warn(
+          `[GigaChat] Model "${model}" unavailable (${err instanceof Error ? err.message.slice(0, 120) : String(err)}), falling back to "${queue[i + 1]}"`,
+        );
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('GigaChat request failed');
+}
 
 const moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const bundledCaFile = path.join(moduleDir, 'certs', 'russian_trusted_ca_bundle.pem');
@@ -224,16 +354,18 @@ export interface GigaChatCompletionResult {
   totalTokens: number;
 }
 
-async function callGigaChatCompletion(params: {
+async function sendGigaChatModelRequest(params: {
+  model: string;
   messages: GigaChatMessage[];
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  allowAuthRetry?: boolean;
 }): Promise<GigaChatCompletionResult> {
   const accessToken = await fetchGigaChatAccessToken();
 
   const requestBody = JSON.stringify({
-    model: GIGACHAT_MODEL,
+    model: params.model,
     temperature: params.temperature ?? 0.1,
     max_tokens: params.maxTokens ?? 450,
     messages: params.messages,
@@ -249,17 +381,18 @@ async function callGigaChatCompletion(params: {
       Accept: 'application/json',
     },
     body: requestBody,
-    timeoutMs: params.timeoutMs ?? 30_000,
+    timeoutMs: params.timeoutMs ?? 42_000,
   });
 
   if (chatRes.status === 401) {
     cachedToken = null;
-    throw new Error(formatGigaChatError(new Error('HTTP 401')));
+    if (params.allowAuthRetry !== false) {
+      return sendGigaChatModelRequest({ ...params, allowAuthRetry: false });
+    }
+    throw new GigaChatHttpError(params.model, 401, chatRes.body);
   }
   if (chatRes.status !== 200) {
-    throw new Error(
-      formatGigaChatError(new Error(`HTTP ${chatRes.status}: ${chatRes.body.slice(0, 180)}`)),
-    );
+    throw new GigaChatHttpError(params.model, chatRes.status, chatRes.body);
   }
 
   const chatData = JSON.parse(chatRes.body) as {
@@ -278,11 +411,39 @@ async function callGigaChatCompletion(params: {
 
   return {
     content: chatData.choices?.[0]?.message?.content || '',
-    model: chatData.model || GIGACHAT_MODEL,
+    model: chatData.model || params.model,
     promptTokens,
     outputTokens,
     totalTokens,
   };
+}
+
+async function callGigaChatCompletion(params: {
+  messages: GigaChatMessage[];
+  temperature?: number;
+  maxTokens?: number;
+  timeoutMs?: number;
+  model?: string;
+}): Promise<GigaChatCompletionResult> {
+  const models = params.model
+    ? [params.model, ...getGigaChatModelChain().filter((m) => m !== params.model)]
+    : getGigaChatModelChain();
+
+  try {
+    return await executeWithModelFallback({
+      models,
+      attempt: (model) =>
+        sendGigaChatModelRequest({
+          model,
+          messages: params.messages,
+          temperature: params.temperature,
+          maxTokens: params.maxTokens,
+          timeoutMs: params.timeoutMs ?? 42_000,
+        }),
+    });
+  } catch (err) {
+    throw new Error(formatGigaChatError(err));
+  }
 }
 
 export interface GigaChatExpansion {
@@ -296,6 +457,11 @@ export interface GigaChatIntent {
   originalTitle?: string;
   releaseYear?: string;
   seasonsInfo?: string;
+  releaseStatus?: ReleaseStatus;
+  releaseStatusNote?: string;
+  isBroadQuery: boolean;
+  titleSuggestions: TitleSuggestionCard[];
+  clarification?: SearchClarification;
   searchQueries: string[];
   webQueries: string[];
   didYouMean: string[];
@@ -308,6 +474,28 @@ function normalizeTitleKey(value: string): string {
     .toLowerCase()
     .replace(/ё/g, 'е')
     .replace(/[«»"'`()[\]]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Strips season/part/episode/format/year qualifiers when checking whether a suggested
+ * title ("Монолог фармацевта") is genuinely different from the user's query
+ * ("Монолог фармацевта 1 сезон") so we never show redundant "Возможно, вы имели в виду"
+ * or "Уточнено" prompts when the user already spelled the title correctly.
+ */
+export function stripSeasonAndFormatQualifiers(text: string): string {
+  return normalizeTitleKey(text)
+    .replace(
+      /(?<![a-zа-яё0-9])(?:\d{1,2}\s*(?:сезон[а-яё]*|сери[ияй][а-яё]*|част[ьи][а-яё]*|season|part|cour|s\d{1,2}|e\d{1,3})|(?:сезон|серия|часть|season|part|cour)\s*\d{1,2}|s\d{1,2}(?:e\d{1,3})?)(?![a-zа-яё0-9])/gi,
+      ' ',
+    )
+    .replace(
+      /(?<![a-zа-яё0-9])(?:аниме|anime|сериал|series|дорама|dorama|kdrama|cdrama|фильм|movie|film|мультфильм|мультсериал|мультик|cartoon|смотреть|онлайн|бесплатно|все\s+серии|полностью|озвучка|субтитры|hd|1080p|720p|4k)(?![a-zа-яё0-9])/gi,
+      ' ',
+    )
+    .replace(/(?<![a-zа-яё0-9])(?:19\d{2}|20\d{2})(?![a-zа-яё0-9])/g, ' ')
+    .replace(/[-–—:|/.,!?]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -335,30 +523,164 @@ function normalizeUrlKey(url: string): string {
   return url.trim().toLowerCase().replace(/\/+$/, '');
 }
 
-function extractJsonObject(rawContent: string): Record<string, unknown> | null {
+function repairUnescapedInnerQuotes(input: string): string {
+  let out = '';
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaped) {
+      out += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      out += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      if (!inString) {
+        inString = true;
+        out += ch;
+      } else {
+        // Look ahead to the next non-whitespace character to tell closing quote vs unescaped inner Russian quote
+        let j = i + 1;
+        while (j < input.length && /\s/.test(input[j])) j += 1;
+        const next = input[j];
+        const isClosing =
+          next === undefined ||
+          next === ':' ||
+          next === '}' ||
+          next === ']' ||
+          (next === ',' && (() => {
+            let k = j + 1;
+            while (k < input.length && /\s/.test(input[k])) k += 1;
+            const afterComma = input[k];
+            return (
+              afterComma === '"' ||
+              afterComma === '{' ||
+              afterComma === '[' ||
+              afterComma === '}' ||
+              afterComma === ']' ||
+              afterComma === '-' ||
+              (afterComma !== undefined && /[0-9tfn]/.test(afterComma))
+            );
+          })());
+        if (isClosing) {
+          inString = false;
+          out += ch;
+        } else {
+          out += '«';
+        }
+      }
+      continue;
+    }
+    if (inString && (ch === '\n' || ch === '\r')) {
+      out += ' ';
+      continue;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+function repairTruncatedJson(input: string): string {
+  const start = input.indexOf('{');
+  if (start === -1) return input;
+  let text = input.slice(start).trim();
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (inString) continue;
+    if (ch === '{') stack.push('}');
+    else if (ch === '[') stack.push(']');
+    else if ((ch === '}' || ch === ']') && stack.length > 0 && stack[stack.length - 1] === ch) {
+      stack.pop();
+      if (stack.length === 0) {
+        return text.slice(0, i + 1);
+      }
+    }
+  }
+
+  // Output was truncated before balancing brackets — close open string & containers cleanly
+  if (inString) {
+    text = text.replace(/\\+$/, '') + '"';
+  }
+  // Remove dangling trailing comma or incomplete `"key":` / `"key"` property
+  text = text
+    .replace(/,\s*"[^"]*"\s*:\s*$/, '')
+    .replace(/,\s*"[^"]*"\s*$/, '')
+    .replace(/:\s*$/, ': ""')
+    .replace(/,\s*$/, '');
+
+  while (stack.length > 0) {
+    text += stack.pop();
+  }
+  return text;
+}
+
+export function extractJsonObject(rawContent: string): Record<string, unknown> | null {
   const cleaned = rawContent
     .replace(/^```(?:json)?\s*/i, '')
     .replace(/\s*```$/i, '')
     .trim();
 
-  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
-  if (!jsonMatch) return null;
-  try {
-    const parsed = JSON.parse(jsonMatch[0]);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-      return parsed as Record<string, unknown>;
-    }
-  } catch {
+  const tryParse = (candidate: string): Record<string, unknown> | null => {
     try {
-      const relaxed = jsonMatch[0].replace(/,\s*([}\]])/g, '$1');
-      const parsed = JSON.parse(relaxed);
+      const parsed = JSON.parse(candidate);
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         return parsed as Record<string, unknown>;
       }
     } catch {
-      return null;
+      // fall through
     }
-  }
+    return null;
+  };
+
+  const firstBrace = cleaned.indexOf('{');
+  if (firstBrace === -1) return null;
+
+  const jsonMatch = cleaned.match(/\{[\s\S]*\}/);
+  const rawSlice = jsonMatch ? jsonMatch[0] : cleaned.slice(firstBrace);
+
+  // 1. Direct strict parse
+  const direct = tryParse(rawSlice);
+  if (direct) return direct;
+
+  // 2. Relaxed trailing commas
+  const noTrailing = rawSlice.replace(/,\s*([}\]])/g, '$1');
+  const relaxed = tryParse(noTrailing);
+  if (relaxed) return relaxed;
+
+  // 3. Repair unescaped inner double quotes (very common in Russian LLM output)
+  const quotesFixed = repairUnescapedInnerQuotes(noTrailing).replace(/,\s*([}\]])/g, '$1');
+  const afterQuotes = tryParse(quotesFixed);
+  if (afterQuotes) return afterQuotes;
+
+  // 4. Repair truncated JSON (balance unclosed strings, arrays, and objects)
+  const truncatedSlice = repairTruncatedJson(repairUnescapedInnerQuotes(cleaned.slice(firstBrace)))
+    .replace(/,\s*([}\]])/g, '$1');
+  const afterTrunc = tryParse(truncatedSlice);
+  if (afterTrunc) return afterTrunc;
+
   return null;
 }
 
@@ -366,9 +688,11 @@ function inferFallbackMediaType(query: string, scope: SearchScope): MediaContent
   if (scope === 'anime') return 'anime';
   if (scope === 'movies') return 'movie';
   const lower = query.toLowerCase();
-  if (/(?:аниме|anime|озвучк|anilibria|animevost)/i.test(lower)) return 'anime';
-  if (/(?:мультфильм|мультик|cartoon)/i.test(lower)) return 'cartoon';
-  if (/(?:сериал|сезон|серия|серии)/i.test(lower)) return 'series';
+  if (/(?:аниме|anime|дунхуа|donghua|озвучк|anilibria|animevost)/i.test(lower)) return 'anime';
+  if (/(?:мультфильм|мультик|мультсериал|cartoon)/i.test(lower)) return 'cartoon';
+  if (/(?:сериал|дорам[аыуе]?|лакорн|kdrama|cdrama|dorama|сезон|серия|серии)/i.test(lower)) {
+    return 'series';
+  }
   if (/(?:клип|песня|концерт|live|трек|music)/i.test(lower)) return 'music';
   if (
     /(?:обзор|гайд|урок|туториал|интервью|подкаст|стрим|прохождение|реакция|разбор|как сделать|видео про|топ\s+\d)/i.test(
@@ -384,9 +708,29 @@ function parseMediaType(raw: unknown, query: string, scope: SearchScope): MediaC
   if (typeof raw === 'string') {
     const norm = raw.trim().toLowerCase();
     if (norm === 'movie' || norm === 'film' || norm === 'фильм') return 'movie';
-    if (norm === 'anime' || norm === 'аниме') return 'anime';
-    if (norm === 'cartoon' || norm === 'мультфильм' || norm === 'мультик') return 'cartoon';
-    if (norm === 'series' || norm === 'tv' || norm === 'сериал') return 'series';
+    if (norm === 'anime' || norm === 'аниме' || norm === 'дунхуа' || norm === 'donghua') {
+      return 'anime';
+    }
+    if (
+      norm === 'cartoon' ||
+      norm === 'мультфильм' ||
+      norm === 'мультик' ||
+      norm === 'мультсериал'
+    ) {
+      return 'cartoon';
+    }
+    if (
+      norm === 'series' ||
+      norm === 'tv' ||
+      norm === 'сериал' ||
+      norm === 'дорама' ||
+      norm === 'dorama' ||
+      norm === 'kdrama' ||
+      norm === 'cdrama' ||
+      norm === 'лакорн'
+    ) {
+      return 'series';
+    }
     if (norm === 'music' || norm === 'clip' || norm === 'клип' || norm === 'музыка') {
       return 'music';
     }
@@ -411,12 +755,15 @@ export function parseGigaChatIntent(
 ): GigaChatIntent {
   const cleanFallback = fallbackQuery.trim();
   const obj = extractJsonObject(rawContent);
+  const heuristicBroad = isBroadOrAmbiguousQuery(cleanFallback);
 
   if (!obj) {
     const contentType = inferFallbackMediaType(cleanFallback, scope);
     return {
       contentType,
       canonicalTitle: cleanFallback,
+      isBroadQuery: heuristicBroad,
+      titleSuggestions: [],
       searchQueries: [cleanFallback],
       webQueries: [`${cleanFallback} смотреть онлайн сайт`],
       didYouMean: [],
@@ -426,6 +773,16 @@ export function parseGigaChatIntent(
   }
 
   const contentType = parseMediaType(obj.contentType ?? obj.type, cleanFallback, scope);
+  const isBroadQuery =
+    typeof obj.isBroadQuery === 'boolean' ? obj.isBroadQuery || heuristicBroad : heuristicBroad;
+
+  const titleSuggestions = parseGigaChatTitleSuggestions(
+    obj.titleSuggestions ?? obj.recommendations ?? obj.variants,
+    contentType,
+  );
+  const clarification = parseGigaChatClarification(
+    obj.clarification ?? obj.clarifyingQuestion,
+  );
 
   const canonicalRaw =
     typeof obj.canonicalTitle === 'string' && obj.canonicalTitle.trim().length >= 2
@@ -436,10 +793,12 @@ export function parseGigaChatIntent(
           ? obj.corrected.trim()
           : cleanFallback;
   const canonicalSanitized = sanitizeCanonicalTitle(canonicalRaw);
-  const canonicalTitle = (canonicalSanitized.length >= 2 ? canonicalSanitized : canonicalRaw).slice(
-    0,
-    120,
-  );
+  const canonicalCandidate = (
+    canonicalSanitized.length >= 2 ? canonicalSanitized : canonicalRaw
+  ).slice(0, 120);
+  const canonicalTitle = isGenericEncyclopediaTitle(canonicalCandidate)
+    ? titleSuggestions[0]?.title || cleanFallback
+    : canonicalCandidate;
 
   const originalRaw =
     typeof obj.originalTitle === 'string' && obj.originalTitle.trim().length >= 2
@@ -448,20 +807,24 @@ export function parseGigaChatIntent(
         ? sanitizeCanonicalTitle(obj.alt.trim()).slice(0, 120)
         : undefined;
   const originalTitle =
-    originalRaw && normalizeTitleKey(originalRaw) !== normalizeTitleKey(canonicalTitle)
+    originalRaw &&
+    !isGenericEncyclopediaTitle(originalRaw) &&
+    normalizeTitleKey(originalRaw) !== normalizeTitleKey(canonicalTitle)
       ? originalRaw
       : undefined;
 
   const didYouMeanSet = new Set<string>();
   const didYouMean: string[] = [];
   const queryKey = normalizeTitleKey(cleanFallback);
+  const queryCoreKey = stripSeasonAndFormatQualifiers(cleanFallback);
 
   const pushSuggestion = (candidate: unknown) => {
     if (typeof candidate !== 'string') return;
     const clean = sanitizeCanonicalTitle(candidate).slice(0, 120);
-    if (clean.length < 2) return;
+    if (clean.length < 2 || isGenericEncyclopediaTitle(clean)) return;
     const key = normalizeTitleKey(clean);
-    if (!key || key === queryKey || didYouMeanSet.has(key)) return;
+    const coreKey = stripSeasonAndFormatQualifiers(clean);
+    if (!key || key === queryKey || (queryCoreKey && coreKey === queryCoreKey) || didYouMeanSet.has(key)) return;
     didYouMeanSet.add(key);
     didYouMean.push(clean);
   };
@@ -469,54 +832,75 @@ export function parseGigaChatIntent(
   if (Array.isArray(obj.didYouMean)) {
     for (const item of obj.didYouMean) {
       pushSuggestion(item);
-      if (didYouMean.length >= 4) break;
+      if (didYouMean.length >= 5) break;
     }
   }
   if (Array.isArray(obj.suggestions)) {
     for (const item of obj.suggestions) {
       pushSuggestion(item);
-      if (didYouMean.length >= 4) break;
+      if (didYouMean.length >= 5) break;
     }
   }
+  const canonicalCoreKey = stripSeasonAndFormatQualifiers(canonicalTitle);
   if (
+    !isBroadQuery &&
+    !isGenericEncyclopediaTitle(canonicalTitle) &&
     normalizeTitleKey(canonicalTitle) !== queryKey &&
+    (!queryCoreKey || canonicalCoreKey !== queryCoreKey) &&
     !didYouMeanSet.has(normalizeTitleKey(canonicalTitle))
   ) {
     didYouMean.unshift(canonicalTitle);
   }
+  // When broad query has titleSuggestions and didYouMean is empty, mirror top suggestion titles
+  if (isBroadQuery && didYouMean.length === 0 && titleSuggestions.length > 0) {
+    for (const sug of titleSuggestions.slice(0, 4)) {
+      pushSuggestion(sug.title);
+    }
+  }
 
+  const maxSearchQueries = 6;
   const queriesSet = new Set<string>();
   const searchQueries: string[] = [];
   const pushQuery = (q: unknown) => {
     if (typeof q !== 'string') return;
     const clean = q.trim().slice(0, 120);
-    if (clean.length < 2) return;
+    if (clean.length < 2 || isGenericEncyclopediaTitle(clean)) return;
     const key = normalizeTitleKey(clean);
     if (!key || queriesSet.has(key)) return;
     queriesSet.add(key);
     searchQueries.push(clean);
   };
 
-  pushQuery(canonicalTitle);
+  if (!isBroadQuery || titleSuggestions.length === 0) {
+    pushQuery(canonicalTitle);
+  }
   if (Array.isArray(obj.searchQueries)) {
     for (const q of obj.searchQueries) {
       pushQuery(q);
-      if (searchQueries.length >= 3) break;
+      if (searchQueries.length >= maxSearchQueries) break;
     }
   }
   if (Array.isArray(obj.queries)) {
     for (const q of obj.queries) {
       pushQuery(q);
-      if (searchQueries.length >= 3) break;
+      if (searchQueries.length >= maxSearchQueries) break;
     }
   }
-  if (originalTitle && searchQueries.length < 3) {
+  // Ensure top visual suggestions are actively searched across video platforms!
+  if (titleSuggestions.length > 0 && searchQueries.length < maxSearchQueries) {
+    for (const sug of titleSuggestions) {
+      pushQuery(sug.searchQuery || sug.title);
+      if (searchQueries.length >= maxSearchQueries) break;
+    }
+  }
+  if (originalTitle && searchQueries.length < maxSearchQueries) {
     pushQuery(originalTitle);
   }
   if (searchQueries.length === 0) {
     pushQuery(cleanFallback);
   }
 
+  const maxWebQueries = 4;
   const webQueries: string[] = [];
   const webSet = new Set<string>();
   const pushWeb = (q: unknown) => {
@@ -532,7 +916,13 @@ export function parseGigaChatIntent(
   if (Array.isArray(obj.webQueries)) {
     for (const wq of obj.webQueries) {
       pushWeb(wq);
-      if (webQueries.length >= 3) break;
+      if (webQueries.length >= maxWebQueries) break;
+    }
+  }
+  if (isBroadQuery && titleSuggestions.length > 0 && webQueries.length < maxWebQueries) {
+    for (const sug of titleSuggestions.slice(0, 2)) {
+      pushWeb(`${sug.title} rutube плейлист все серии`);
+      if (webQueries.length >= maxWebQueries) break;
     }
   }
   if (webQueries.length === 0) {
@@ -566,15 +956,35 @@ export function parseGigaChatIntent(
       ? obj.seasonsInfo.trim().slice(0, 60)
       : undefined;
 
+  const rawReleaseStatus =
+    typeof obj.releaseStatus === 'string' ? obj.releaseStatus.trim().toLowerCase() : '';
+  const releaseStatus: ReleaseStatus | undefined =
+    rawReleaseStatus === 'released' ||
+    rawReleaseStatus === 'ongoing' ||
+    rawReleaseStatus === 'not_released' ||
+    rawReleaseStatus === 'unknown'
+      ? rawReleaseStatus
+      : undefined;
+
+  const releaseStatusNote =
+    typeof obj.releaseStatusNote === 'string' && obj.releaseStatusNote.trim().length >= 6
+      ? sanitizeLineText(obj.releaseStatusNote, 240)
+      : undefined;
+
   return {
     contentType,
     canonicalTitle,
     originalTitle,
     releaseYear,
     seasonsInfo,
-    searchQueries: searchQueries.slice(0, 3),
-    webQueries: webQueries.slice(0, 3),
-    didYouMean: didYouMean.slice(0, 4),
+    releaseStatus,
+    releaseStatusNote,
+    isBroadQuery,
+    titleSuggestions,
+    clarification,
+    searchQueries: searchQueries.slice(0, maxSearchQueries),
+    webQueries: webQueries.slice(0, maxWebQueries),
+    didYouMean: didYouMean.slice(0, 5),
     mustHave,
     exclude,
   };
@@ -618,13 +1028,18 @@ export function buildCandidateListForGigaChat(candidates: VideoSearchResult[]): 
           : platformLabel(item.platform);
       const dur = item.duration && item.duration !== '—' ? item.duration : 'неизв.';
       const eps =
-        item.hasEpisodes && item.episodesCount && item.episodesCount > 0
-          ? item.platform === 'web'
-            ? ` | ${item.episodesCount} сер.`
-            : ` | ПЛЕЙЛИСТ ${item.episodesCount} сер.`
-          : item.hasEpisodes
-            ? ' | список серий'
-            : '';
+        item.hasEpisodes &&
+        item.episodesAired &&
+        item.episodesTotal &&
+        item.episodesAired < item.episodesTotal
+          ? ` | ПЛЕЙЛИСТ ${item.episodesAired} из ${item.episodesTotal} сер. (онгоинг)`
+          : item.hasEpisodes && item.episodesCount && item.episodesCount > 0
+            ? item.platform === 'web'
+              ? ` | ${item.episodesCount} сер.`
+              : ` | ПЛЕЙЛИСТ ${item.episodesCount} сер.`
+            : item.hasEpisodes
+              ? ' | список серий'
+              : '';
       const channel =
         item.platform === 'web'
           ? item.parsedInfo
@@ -697,7 +1112,28 @@ export function parseGigaChatFilterVerdict(
     seenIdx.add(zeroIdx);
 
     const base = candidates[zeroIdx];
-    kept.push(tag ? { ...base, aiTag: tag } : base);
+    let safeTag = tag;
+    if (safeTag) {
+      // Never let LLM hallucinate a different platform name (e.g. "YummyAnime" on a Rutube playlist)
+      const mentionsWrongPlatform =
+        (base.platform === 'rutube' && /\b(?:yummyanime|anime365|anilibria|animevost|vk\s*видео)\b/i.test(safeTag)) ||
+        (base.platform === 'vk' && /\b(?:yummyanime|anime365|anilibria|animevost|rutube)\b/i.test(safeTag)) ||
+        (isAnimePlatform(base.platform) && /\b(?:rutube|vk\s*видео)\b/i.test(safeTag));
+      // Never let LLM cite a wrong episode count when we already have the exact verified count
+      const tagEpsMatch = safeTag.match(/(\d{1,3})\s*сер/i);
+      const tagEpsNum = tagEpsMatch ? Number(tagEpsMatch[1]) : null;
+      const hasMismatchedEps =
+        tagEpsNum !== null &&
+        typeof base.episodesCount === 'number' &&
+        base.episodesCount > 0 &&
+        tagEpsNum !== base.episodesCount &&
+        tagEpsNum !== base.episodesAired &&
+        tagEpsNum !== base.episodesTotal;
+      if (mentionsWrongPlatform || hasMismatchedEps) {
+        safeTag = undefined;
+      }
+    }
+    kept.push(safeTag ? { ...base, aiTag: safeTag } : base);
   }
 
   const summary =
@@ -761,12 +1197,12 @@ function buildFilterRulesForType(contentType: MediaContentType): string {
       ].join('\n');
     case 'series':
       return [
-        'ПОЛЬЗОВАТЕЛЬ ИЩЕТ ТЕЛЕСЕРИАЛ для просмотра и скачивания БЕЗ РЕКЛАМЫ прямо внутри приложения.',
+        'ПОЛЬЗОВАТЕЛЬ ИЩЕТ ТЕЛЕСЕРИАЛ / ДОРАМУ (ИГРОВОЙ СЕРИАЛ С ЖИВЫМИ АКТЁРАМИ) для просмотра и скачивания БЕЗ РЕКЛАМЫ прямо внутри приложения.',
         'СТРОГИЙ ПРИОРИТЕТ РАНЖИРОВАНИЯ (сверху вниз):',
-        '1) ПЕРВЫМИ В СПИСКЕ — плейлисты Rutube с сериями (ПЛЕЙЛИСТ N сер.) и прямые потоки серий (удобный посерийный просмотр и скачивание по сезонам внутри приложения).',
-        '2) ВТОРЫМИ — полные сезоны и подборки «все серии» на VK Видео и Rutube.',
-        '3) ТРЕТЬИМИ (СРАЗУ ПОД «ВСЕ СЕРИИ») — отдельные чистые полные серии («1 сезон 1 серия», «2 серия» и т.д.) на VK Видео и Rutube, чтобы пользователь мог смотреть и скачивать сериал по сериям!',
-        'СТРОГО отсеивай: трейлеры, обзоры, разборы, пересказы сюжета, нарезки моментов, интервью, реакции, стримы, посторонние сериалы (например «Менталистка» ≠ «Менталист») и чужие сезоны, если указан конкретный сезон.',
+        '1) ПЕРВЫМИ В СПИСКЕ — плейлисты Rutube с сериями игрового сериала/дорамы (ПЛЕЙЛИСТ N сер.) и прямые потоки серий.',
+        '2) ВТОРЫМИ — полные сезоны и подборки «все серии» игрового сериала/дорамы на VK Видео и Rutube.',
+        '3) ТРЕТЬИМИ (СРАЗУ ПОД «ВСЕ СЕРИИ») — отдельные чистые полные серии («1 сезон 1 серия», «2 серия» и т.д.) на VK Видео и Rutube.',
+        'СТРОГО ОТСЕИВАЙ: ЛЮБЫЕ аниме, дунхуа, мультфильмы, OVA и аниме-адаптации с тем же названием (например, аниме «Аватар короля» 2017/2020/2024 ≠ дорама «Аватар короля» 2019!), трейлеры, обзоры, разборы, пересказы сюжета, нарезки моментов, интервью, реакции, стримы, посторонние сериалы («Менталистка» ≠ «Менталист») и чужие сезоны.',
       ].join('\n');
     case 'music':
       return 'ПОЛЬЗОВАТЕЛЬ ИЩЕТ МУЗЫКАЛЬНЫЙ КЛИП / КОНЦЕРТ / ТРЕК. Оставляй релевантные клипы, живые выступления, концерты и аудио/видео нужного исполнителя или песни на VK Видео, Rutube и др. Отсеивай спам и несвязанные видео.';
@@ -777,16 +1213,115 @@ function buildFilterRulesForType(contentType: MediaContentType): string {
 }
 
 const JUNK_VIDEO_RE =
-  /(?:трейлер|тизер|trailer|teaser|обзор|разбор|реакц|reaction|мнение|пересказ|краткий\s+пересказ|о\s+фильме|за\s+кадром|интервью|прохождение|смотрим\s+(?:аниме|фильм|сериал|мульт|вместе|на\s+стриме)|на\s+стриме|(?:^|[^a-zа-я0-9])стрим(?=$|[^a-zа-я0-9])|\bstream\b|переозвучк|озвучка\s+\d+\s*[-–]\s*\d+\s*глав|(?:^|[^a-zа-я0-9])глав[аы](?=$|[^a-zа-я0-9])|опенинг|эндинг|opening|ending|оркестр|orchestra|саундтрек|главная\s+тема|asmr|другими\s+глазами|циммер|zimmer|аудиокниг|подкаст|бред\s+меняйлова|gameplay|рецепт|tiktok|shorts|нарезк|прикол|edit|amv|\bost\b|клип\s+к|парод|parody|камеди|comedy\s*club|не\s+прошел\s+цензур|фокусник|как\s+перестать)/i;
+  /(?:трейлер|тизер|trailer|teaser|обзор|разбор|реакц|reaction|мнение|пересказ|краткий\s+пересказ|о\s+фильме|за\s+кадром|интервью|прохождение|^(?:смотрим|смотрю|посмотрим|досмотрим|досматриваем|вяжу\s+и\s+смотрю)(?=$|[^a-zа-яё0-9])|(?:^|[^a-zа-яё0-9])вяжу\s+и\s+смотрю(?=$|[^a-zа-яё0-9])|смотрим\s+(?:аниме|фильм|сериал|мульт|вместе|на\s+стриме)|на\s+стриме|(?:^|[^a-zа-я0-9])стрим(?:а|е|у|ом|ов|ы|ер[а-я]*)?(?=$|[^a-zа-я0-9])|\bstream(?:er)?s?\b|\bvk[\s_-]?play\b|прям(?:ая|ой)\s+(?:трансляци[яию]|эфир[аеу]?)|запись\s+(?:прямой|трансляции|эфира)|на\s+мероприятии|^видео\s+от\s+|автопутешеств|фанкам|fancam|backstage|бэкстейдж|фан[\s-]?встреч|fanmeeting|(?:^|[^a-zа-я0-9])влог(?:а|е|и|ов)?(?=$|[^a-zа-я0-9])|\bvlogs?\b|акт[её]ры\s+дубляжа|переозвучк|озвучка\s+\d+\s*[-–]\s*\d+\s*глав|(?:^|[^a-zа-я0-9])глав[аы](?=$|[^a-zа-я0-9])|опенинг|эндинг|opening|ending|оркестр|orchestra|саундтрек|главная\s+тема|theme\s+song|full\s+ost|cdrama\s+ost|asmr|другими\s+глазами|циммер|zimmer|аудиокниг|подкаст|бред\s+меняйлова|gameplay|рецепт|tiktok|shorts|нарезк|прикол|edit|amv|\bost\b|клип\s+(?:к|на)|парод|parody|камеди|comedy\s*club|не\s+прошел\s+цензур|фокусник|как\s+перестать)/i;
 
 const JUNK_CHANNEL_RE =
-  /(?:оркестр|orchestra|asmr|аудиобиблиотека|красный\s+циник|интернетурок|otaku\s+melodies|реакц|\bstream\b|(?:^|[^a-zа-я0-9])стрим(?=$|[^a-zа-я0-9])|shikimori)/i;
+  /(?:оркестр|orchestra|asmr|аудиобиблиотека|красный\s+циник|интернетурок|otaku\s+melodies|реакц|обзор|литпозор|\bstream(?:er)?\b|(?:^|[^a-zа-я0-9])стрим(?:ер[а-я]*)?(?=$|[^a-zа-я0-9])|vk[\s_-]?play|twitch|твич|смотрю\s+всякое|смотрим\s+вместе|вяжу\s+и\s+смотрю|shikimori)/i;
+
+const NEWS_ANNOUNCEMENT_VIDEO_RE =
+  /(?:^продолжени[ея]\s+|дата\s+выхода|когда\s+выйдет|анонс\s+(?:\d|сезон|аниме|фильм|втор|трет|част)|новости\s+(?:аниме|кино))/i;
+
+const EXPLICIT_ANIME_OR_CARTOON_RE =
+  /(?:^|[^a-zа-яё0-9])(?:аниме(?:-[a-zа-яё]+)?|anime|дунхуа|donghua|мультфильм[ауеы]?|мультсериал[ауеы]?|мультик[ауеи]?|анимационн[а-яё]*|ова|овы|ova|amv)(?=$|[^a-zа-яё0-9])/i;
+
+const EXPLICIT_ANIME_CHANNEL_RE =
+  /(?:^|[^a-zа-яё0-9])(?:аниме|anime|дунхуа|donghua|anilibria|animevost|animego|anime365|yummyanime|anidub|anistar|shiza|jam\s*club)(?=$|[^a-zа-яё0-9])/i;
+
+const EXPLICIT_DORAMA_OR_LIVE_ACTION_RE =
+  /(?:^|[^a-zа-яё0-9])(?:дорам[аыуе]?|dorama|kdrama|cdrama|лакорн|live[\s-]?action|с\s+живыми\s+акт[её]рами)(?=$|[^a-zа-яё0-9])/i;
 
 const NON_PLAYABLE_HOST_RE = /(?:^|\.)shikimori\.(?:one|me|org)$/i;
 
 /**
+ * Ensures live-action doramas/TV series never get polluted by anime/donghua/cartoon adaptations
+ * of the same title (e.g. anime "Аватар короля" 2017 when user chose the 2019 dorama), and vice versa.
+ */
+export function isFormatCompatibleWithContentType(
+  item: Pick<VideoSearchResult, 'title' | 'channel' | 'platform' | 'snippet'>,
+  contentType: MediaContentType,
+): boolean {
+  const titleNorm = normalizeTitleKey(item.title || '');
+  const channelNorm = normalizeTitleKey(item.channel || '');
+  const snippetNorm = normalizeTitleKey(item.snippet || '');
+
+  if (contentType === 'series') {
+    if (isAnimePlatform(item.platform)) return false;
+    if (EXPLICIT_ANIME_OR_CARTOON_RE.test(titleNorm)) return false;
+    if (channelNorm && EXPLICIT_ANIME_CHANNEL_RE.test(channelNorm)) return false;
+    if (
+      snippetNorm &&
+      /(?:аниме-сериал|дунхуа|donghua|японское\s+аниме|китайское\s+аниме)/i.test(snippetNorm) &&
+      !EXPLICIT_DORAMA_OR_LIVE_ACTION_RE.test(titleNorm)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  if (contentType === 'anime') {
+    if (EXPLICIT_DORAMA_OR_LIVE_ACTION_RE.test(titleNorm) && !EXPLICIT_ANIME_OR_CARTOON_RE.test(titleNorm)) {
+      return false;
+    }
+    return true;
+  }
+
+  if (contentType === 'cartoon') {
+    if (EXPLICIT_DORAMA_OR_LIVE_ACTION_RE.test(titleNorm)) return false;
+    return true;
+  }
+
+  if (contentType === 'movie') {
+    if (isAnimePlatform(item.platform)) return false;
+    if (/(?:аниме-сериал|мультсериал)/i.test(titleNorm)) return false;
+    return true;
+  }
+
+  return true;
+}
+
+/**
+ * Detects cached search results polluted by cross-format items (e.g. anime playlists inside a series/dorama cache).
+ */
+export function hasContentTypeMismatchInResults(
+  results: VideoSearchResult[],
+  contentType: MediaContentType,
+): boolean {
+  if (contentType !== 'series' && contentType !== 'anime') return false;
+  return results.some((item) => !isFormatCompatibleWithContentType(item, contentType));
+}
+
+/**
+ * Detects cached named-media results polluted by actor livestreams, event recordings, or junk clips.
+ */
+export function hasJunkVideoInResults(
+  results: VideoSearchResult[],
+  contentType: MediaContentType,
+): boolean {
+  if (
+    contentType !== 'series' &&
+    contentType !== 'movie' &&
+    contentType !== 'cartoon' &&
+    contentType !== 'anime'
+  ) {
+    return false;
+  }
+  return results.some((item) => {
+    if (item.platform === 'rutube' && isRutubePaywallChannel(item.channel)) {
+      return true;
+    }
+    const titleNorm = normalizeTitleKey(item.title || '');
+    const channelNorm = normalizeTitleKey(item.channel || '');
+    return (
+      JUNK_VIDEO_RE.test(titleNorm) ||
+      NEWS_ANNOUNCEMENT_VIDEO_RE.test(titleNorm) ||
+      (Boolean(channelNorm) && JUNK_CHANNEL_RE.test(channelNorm))
+    );
+  });
+}
+
+/**
  * Enforces the core product rule: every card shown in «Кадр» must be directly playable
- * and downloadable in-app without redirecting to ad-riddled external websites.
+ * and downloadable in-app without redirecting to ad-riddled external websites or broken landing pages.
  */
 export function isPlayableInApp(item: VideoSearchResult): boolean {
   try {
@@ -797,6 +1332,15 @@ export function isPlayableInApp(item: VideoSearchResult): boolean {
   }
   if (/shikimori/i.test(item.channel || '')) return false;
   if (item.platform === 'web' && item.downloadableHint !== 'extractor') return false;
+  if (item.platform === 'vk' && !extractVkVideoIds(item.url)) return false;
+  if (
+    item.platform === 'rutube' &&
+    !extractRutubeId(item.url) &&
+    !extractRutubePlaylistId(item.url)
+  ) {
+    return false;
+  }
+  if (item.platform === 'dailymotion' && !extractDailymotionId(item.url)) return false;
   return true;
 }
 
@@ -804,14 +1348,38 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-function tokenMatchesText(tok: string, text: string): boolean {
-  if (!text.includes(tok)) return false;
-  // Block Russian derivational lookalike words (e.g. "менталистка" must not match "менталист")
+/**
+ * Stem-aware token matcher: matches Russian case/number inflections
+ * (e.g. "король" <-> "короля", "геймеры" <-> "геймеров", "аватар" <-> "аватара")
+ * while still rejecting derivational lookalikes ("менталистка" != "менталист").
+ */
+export function tokenMatchesText(tok: string, text: string): boolean {
+  const stem = stemToken(tok);
+  const hasExact = text.includes(tok);
+  const hasStem = stem.length >= 4 && text.includes(stem);
+  if (!hasExact && !hasStem) return false;
+
   if (tok.length >= 5 && /[а-я]/i.test(tok)) {
-    const re = new RegExp(`(?:^|[^a-zа-я0-9])${escapeRegExp(tok)}(?!к[аиуеоя])`, 'i');
-    return re.test(text);
+    const exactRe = new RegExp(`(?:^|[^a-zа-я0-9])${escapeRegExp(tok)}(?!к[аиуеоя])`, 'i');
+    if (hasExact && exactRe.test(text)) return true;
+
+    if (hasStem && stem !== tok) {
+      const stemRe = new RegExp(
+        `(?:^|[^a-zа-я0-9])${escapeRegExp(stem)}[а-я]{0,4}(?=$|[^a-zа-я0-9])`,
+        'i',
+      );
+      const badDerivRe = new RegExp(`(?:^|[^a-zа-я0-9])${escapeRegExp(tok)}к[аиуеоя]`, 'i');
+      return stemRe.test(text) && !badDerivRe.test(text);
+    }
+    return false;
   }
-  return true;
+
+  if (hasExact) return true;
+  if (hasStem) {
+    const stemRe = new RegExp(`(?:^|[^a-zа-я0-9])${escapeRegExp(stem)}`, 'i');
+    return stemRe.test(text);
+  }
+  return false;
 }
 
 function matchesTitleTokenGroup(tokens: string[], text: string): boolean {
@@ -854,10 +1422,31 @@ export function extractRequestedSeason(query: string): number | null {
   return null;
 }
 
+const RUSSIAN_ORDINAL_PARTS: Array<[RegExp, number]> = [
+  [/(?:^|[^а-я])перв(?:ая|ой|ую)\s+част/i, 1],
+  [/(?:^|[^а-я])втор(?:ая|ой|ую)\s+част/i, 2],
+  [/(?:^|[^а-я])трет(?:ья|ьей|ью)\s+част/i, 3],
+];
+
+export function extractRequestedPart(query: string): number | null {
+  const norm = normalizeTitleKey(query);
+  const m =
+    norm.match(/(?:часть|part|cour)\s*(\d{1,2})\b/i) ||
+    norm.match(/\b(\d{1,2})(?:-?я)?\s*(?:часть|part|cour)\b/i);
+  if (m?.[1]) {
+    const n = Number(m[1]);
+    return Number.isFinite(n) && n > 0 && n <= 10 ? n : null;
+  }
+  for (const [re, num] of RUSSIAN_ORDINAL_PARTS) {
+    if (re.test(norm)) return num;
+  }
+  return null;
+}
+
 /**
- * Pure season filter: accepts multi-season playlists covering the requested season,
- * rejects explicit wrong seasons (including Russian ordinals and anime sequels like "Тайтл 2" / "Фильм"),
- * and accepts implicit Season-1 anime titles (e.g. "Монолог фармацевта" 2023).
+ * Pure season + part/cour filter: accepts multi-season playlists covering the requested season,
+ * rejects explicit wrong seasons or parts (e.g. "Часть 2" when user asked for "Часть 1"),
+ * and accepts implicit Season-1/Part-1 anime titles (e.g. "Монолог фармацевта 3").
  */
 export function matchesRequestedSeason(
   title: string,
@@ -871,9 +1460,26 @@ export function matchesRequestedSeason(
     url?: string;
   },
 ): boolean {
-  if (requestedSeason === null) return true;
   const titleNorm = normalizeTitleKey(title);
-  if (!titleNorm) return false;
+  if (!titleNorm) return requestedSeason === null;
+
+  // Enforce Part/Cour matching (e.g. "Монолог фармацевта 3 сезон. Часть 1" MUST reject "Часть 2" / "Part 2"!)
+  const requestedPart = options?.query ? extractRequestedPart(options.query) : null;
+  if (requestedPart !== null) {
+    const candidatePart = extractRequestedPart(title);
+    if (candidatePart !== null && candidatePart !== requestedPart) {
+      return false;
+    }
+    // If user explicitly requested Part 2+, a bare title without a part number is Part 1 — reject unless multi-cour
+    if (candidatePart === null && requestedPart > 1 && contentType === 'anime') {
+      const eps = options?.episodesCount ?? 0;
+      if (!options?.hasEpisodes || eps < 20) {
+        return false;
+      }
+    }
+  }
+
+  if (requestedSeason === null) return true;
 
   // 1. Multi-season ranges (e.g., "1-7 сезон", "сезоны 1-7") — must NOT match "2 сезон 1-5 серии"!
   const rangeMatch =
@@ -987,6 +1593,10 @@ export function matchesRequestedSeason(
 function extractTitleTokens(title: string): string[] {
   const stop = new Set([
     'сериал',
+    'дорама',
+    'дорамы',
+    'дораму',
+    'лакорн',
     'фильм',
     'мультфильм',
     'аниме',
@@ -997,6 +1607,8 @@ function extractTitleTokens(title: string): string[] {
     'смотреть',
     'онлайн',
     'бесплатно',
+    'озвучка',
+    'субтитры',
     'hd',
     'full',
     'the',
@@ -1007,6 +1619,122 @@ function extractTitleTokens(title: string): string[] {
   return normalizeTitleKey(title)
     .split(/[^a-zа-я0-9]+/i)
     .filter((w) => w.length >= 3 && !/^\d+$/.test(w) && !stop.has(w));
+}
+
+function stripYearClutter(raw: string): string {
+  return raw
+    .replace(/\b(?:19|20)\d{2}(?:\s*[-–—]\s*(?:19|20)\d{2})?\b/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Splits localized compound titles like «Киберкраш: Влюбиться в твою улыбку» into
+ * meaningful subtitle variants («Влюбиться в твою улыбку», «Киберкраш») so real
+ * VK/Rutube uploads using only one half of the localized title still match cleanly.
+ */
+function splitColonSubtitleVariants(title: string): string[] {
+  const clean = title.trim();
+  if (!clean) return [];
+  const parts = clean
+    .split(/\s*(?::|\/|\||—|–)\s*/g)
+    .map((p) => p.trim())
+    .filter((p) => p.length >= 3);
+
+  const variants: string[] = [];
+  const seen = new Set<string>([normalizeTitleKey(clean)]);
+  for (const part of parts) {
+    const tokens = extractTitleTokens(part);
+    const isDistinctiveSingleWord = tokens.length === 1 && tokens[0].length >= 7;
+    if (tokens.length >= 2 || isDistinctiveSingleWord) {
+      const key = normalizeTitleKey(part);
+      if (key && !seen.has(key)) {
+        seen.add(key);
+        variants.push(part);
+      }
+    }
+  }
+  return variants;
+}
+
+function expandTitleVariantsForTokens(title: string): string[][] {
+  const groups: string[][] = [];
+  const full = extractTitleTokens(title);
+  if (full.length > 0) groups.push(full);
+  for (const variant of splitColonSubtitleVariants(title)) {
+    const subTokens = extractTitleTokens(variant);
+    if (subTokens.length > 0) groups.push(subTokens);
+  }
+  return groups;
+}
+
+/**
+ * Detects when an LLM hijacks a concrete multi-word user query into a different franchise
+ * sharing only a subset of words (e.g. «Аватар короля» -> «Аватар» or «Аватар: Легенда об Аанге»),
+ * while still allowing genuine same-length mixed-up title corrections
+ * (e.g. «глубоководный рубеж» -> «Глубоководный горизонт») and valid colon-subtitle trims.
+ */
+export function isFranchiseHijackOfQuery(
+  query: string,
+  canonicalTitle: string,
+  confirmedReconTexts: string[] = [],
+): boolean {
+  const queryTokens = extractTitleTokens(query);
+  const canonicalTokens = extractTitleTokens(canonicalTitle);
+  if (queryTokens.length < 2 || canonicalTokens.length === 0) return false;
+
+  const queryNorm = normalizeTitleKey(query);
+  const canonicalNorm = normalizeTitleKey(canonicalTitle);
+
+  const missingQueryTokens = queryTokens.filter((qt) => !tokenMatchesText(qt, canonicalNorm));
+  if (missingQueryTokens.length === 0) return false;
+
+  // If user typed a compound colon title («Киберкраш: Влюбиться в твою улыбку») and canonicalTitle
+  // equals one full multi-word subtitle segment («Влюбиться в твою улыбку»), that's a valid trim.
+  if (/[:/|—–]/.test(query)) {
+    const querySubs = splitColonSubtitleVariants(query);
+    if (
+      querySubs.some(
+        (sub) =>
+          extractTitleTokens(sub).length >= 2 &&
+          normalizeTitleKey(sub) === canonicalNorm,
+      )
+    ) {
+      return false;
+    }
+  }
+
+  // Case A: Collapsed to a strictly shorter subset of the query words (e.g. «Аватар король» -> «Аватар»)
+  const collapsedToShorterSubset =
+    canonicalTokens.length < queryTokens.length &&
+    canonicalTokens.every((ct) => tokenMatchesText(ct, queryNorm));
+  if (collapsedToShorterSubset) return true;
+
+  // Case B: Recon explicitly confirmed that ALL query tokens exist together as a real work,
+  // yet GigaChat dropped a query token and rewrote it to something else.
+  const reconConfirmsQuery = confirmedReconTexts.some((txt) => {
+    const norm = normalizeTitleKey(txt);
+    return norm.length > 0 && queryTokens.every((qt) => tokenMatchesText(qt, norm));
+  });
+  if (reconConfirmsQuery) return true;
+
+  // Case C: Colon/dash subtitle franchise hijack (e.g. «Аватар короля» -> «Аватар: Легенда об Аанге»)
+  const matchedQueryCount = queryTokens.length - missingQueryTokens.length;
+  const addedUnrelatedTokens = canonicalTokens.filter((ct) => !tokenMatchesText(ct, queryNorm));
+  if (
+    /[:—–]/.test(canonicalTitle) &&
+    matchedQueryCount >= 1 &&
+    addedUnrelatedTokens.length >= 1
+  ) {
+    return true;
+  }
+
+  // Case D: Kept a partial word from a 2+ word query and invented 2+ brand-new unrelated words
+  if (matchedQueryCount >= 1 && addedUnrelatedTokens.length >= 2) {
+    return true;
+  }
+
+  return false;
 }
 
 function normalizeChannelKey(item: VideoSearchResult): string {
@@ -1037,8 +1765,23 @@ function isCleanCandidateForMedia(params: {
   if (!titleNorm) return false;
 
   const channelNorm = normalizeTitleKey(item.channel || '');
-  if (JUNK_VIDEO_RE.test(titleNorm)) return false;
+  if (item.platform === 'rutube' && isRutubePaywallChannel(item.channel)) return false;
+  if (JUNK_VIDEO_RE.test(titleNorm) || NEWS_ANNOUNCEMENT_VIDEO_RE.test(titleNorm)) return false;
   if (channelNorm && JUNK_CHANNEL_RE.test(channelNorm)) return false;
+  if (!isFormatCompatibleWithContentType(item, contentType)) return false;
+
+  // Reject YouTube-style "ЛУЧШИЕ ДОРАМЫ ПРО ГЕЙМЕРОВ" / "ТОП-10 сериалов" listicle videos (not actual watchable episodes)
+  if (
+    !item.hasEpisodes &&
+    (item.durationSeconds ?? 0) > 0 &&
+    (item.durationSeconds ?? 0) < 2100 &&
+    /(?:лучшие\s+(?:дорам|сериал|фильм|аниме)|топ[\s-]?\d+\s+(?:дорам|сериал|фильм|аниме)|подборка\s+(?:дорам|сериал|фильм|аниме)|дорам[аы]\s+и\s+фильм[аы]\s+про)/i.test(
+      titleNorm,
+    ) &&
+    !/(?:все\s+сери|сезон|серия\s*\d|\d+\s*сери)/i.test(titleNorm)
+  ) {
+    return false;
+  }
 
   if (
     !matchesRequestedSeason(item.title || '', requestedSeason, contentType, {
@@ -1061,9 +1804,13 @@ function isCleanCandidateForMedia(params: {
         ? 2400
         : contentType === 'cartoon'
           ? 300
-          : isSingleEp
-            ? 420
-            : 600;
+          : contentType === 'series'
+            ? isSingleEp
+              ? 900
+              : 1500
+            : isSingleEp
+              ? 420
+              : 600;
     if (dur > 0 && dur < minSec) return false;
   }
 
@@ -1077,12 +1824,57 @@ function isCleanCandidateForMedia(params: {
   return true;
 }
 
+function extractSingleReleaseYear(releaseYear?: string): string | undefined {
+  if (!releaseYear) return undefined;
+  const m = releaseYear.match(/\b((?:19|20)\d{2})\b/);
+  return m?.[1];
+}
+
+function scoreFormatAndYearAlignment(
+  item: VideoSearchResult,
+  contentType: MediaContentType,
+  query: string,
+  releaseYear?: string,
+): number {
+  const titleNorm = normalizeTitleKey(item.title || '');
+  const isDoramaIntent =
+    contentType === 'series' &&
+    /(?:дорам|dorama|kdrama|cdrama|лакорн)/i.test(query);
+
+  let bonus = 0;
+  if (isDoramaIntent) {
+    if (EXPLICIT_DORAMA_OR_LIVE_ACTION_RE.test(titleNorm)) {
+      bonus += 45;
+    }
+    if (/(?:^|[^a-zа-яё0-9])сериал(?=$|[^a-zа-яё0-9])/i.test(titleNorm)) {
+      bonus += 10;
+    }
+  }
+
+  const targetYear = extractSingleReleaseYear(releaseYear);
+  if (targetYear) {
+    const yearsInTitle = Array.from(titleNorm.matchAll(/\b((?:19|20)\d{2})\b/g)).map((m) => m[1]);
+    if (yearsInTitle.includes(targetYear)) {
+      bonus += 30;
+    } else if (
+      yearsInTitle.length > 0 &&
+      !EXPLICIT_DORAMA_OR_LIVE_ACTION_RE.test(titleNorm)
+    ) {
+      // Unlabeled upload tagged with a different adaptation's year (e.g. 2017 anime vs 2019 dorama)
+      bonus -= 40;
+    }
+  }
+
+  return bonus;
+}
+
 function scoreDirectVideoRelevance(
   item: VideoSearchResult,
   tokenGroups: string[][],
   requestedSeason: number | null,
   contentType: MediaContentType,
   query: string,
+  releaseYear?: string,
 ): number {
   if (
     !isCleanCandidateForMedia({
@@ -1099,7 +1891,7 @@ function scoreDirectVideoRelevance(
   const titleNorm = normalizeTitleKey(item.title || '');
   const dur = item.durationSeconds ?? 0;
 
-  let score = 50;
+  let score = 50 + scoreFormatAndYearAlignment(item, contentType, query, releaseYear);
   if (requestedSeason !== null) {
     const seasonRe = new RegExp(
       `(?:\\b${requestedSeason}\\s*(?:сезон|сез|season)|(?:сезон|season)\\s*${requestedSeason}\\b|\\bs0?${requestedSeason}e\\d)`,
@@ -1121,10 +1913,20 @@ function scoreDirectVideoRelevance(
     } else if (dur >= 2100) {
       score += 15;
     }
+    // For Russian queries, prioritize Russian-titled / dubbed episodes ahead of ENGSUB / MULTISUB uploads
+    if (/[а-яё]/i.test(query)) {
+      const hasRussianTitle = /[а-яё]{3,}/i.test(titleNorm);
+      const isEngSub = /\bengsub\b|english\s+subtitles/i.test(titleNorm);
+      if (hasRussianTitle && !isEngSub) {
+        score += 22;
+      } else if (isEngSub) {
+        score -= 10;
+      }
+    }
   }
   if (item.thumbnail) score += 5;
 
-  return score;
+  return Math.max(1, score);
 }
 
 function scoreAnimePlatformRelevance(item: VideoSearchResult): number {
@@ -1156,16 +1958,29 @@ export function ensureBalancedMultiSourceResults(params: {
   canonicalTitle: string;
   originalTitle?: string;
   didYouMean?: string[];
+  extraTokenTitles?: string[];
   contentType: MediaContentType;
   scope: SearchScope;
+  releaseYear?: string;
 }): VideoSearchResult[] {
-  const { kept, candidates, query, canonicalTitle, originalTitle, didYouMean, contentType, scope } =
-    params;
+  const {
+    kept,
+    candidates,
+    query,
+    canonicalTitle,
+    originalTitle,
+    didYouMean,
+    extraTokenTitles,
+    contentType,
+    scope,
+    releaseYear,
+  } = params;
 
   const tokenGroups: string[][] = [
-    extractTitleTokens(canonicalTitle),
-    ...(originalTitle ? [extractTitleTokens(originalTitle)] : []),
-    ...(didYouMean ?? []).map((t) => extractTitleTokens(t)),
+    ...expandTitleVariantsForTokens(canonicalTitle),
+    ...(originalTitle ? expandTitleVariantsForTokens(originalTitle) : []),
+    ...(didYouMean ?? []).flatMap((t) => expandTitleVariantsForTokens(t)),
+    ...(extraTokenTitles ?? []).flatMap((t) => expandTitleVariantsForTokens(t)),
   ].filter((g) => g.length > 0);
 
   const requestedSeason = extractRequestedSeason(query);
@@ -1244,9 +2059,14 @@ export function ensureBalancedMultiSourceResults(params: {
           ...item,
           aiTag:
             item.aiTag ||
-            (item.hasEpisodes && item.episodesCount
-              ? `${platformLabel(item.platform)} · ${item.episodesCount} сер.`
-              : platformLabel(item.platform)),
+            (item.hasEpisodes &&
+            item.episodesAired &&
+            item.episodesTotal &&
+            item.episodesAired < item.episodesTotal
+              ? `${platformLabel(item.platform)} · ${item.episodesAired} из ${item.episodesTotal} сер. (онгоинг)`
+              : item.hasEpisodes && item.episodesCount
+                ? `${platformLabel(item.platform)} · ${item.episodesCount} сер.`
+                : platformLabel(item.platform)),
         };
         if (tryPush(tagged)) added += 1;
       }
@@ -1267,7 +2087,13 @@ export function ensureBalancedMultiSourceResults(params: {
             (c.episodesCount ?? 0) >= 2 &&
             !seenUrls.has(normalizeUrlKey(c.url)),
         )
-        .sort((a, b) => (b.episodesCount ?? 0) - (a.episodesCount ?? 0));
+        .sort((a, b) => {
+          const alignDiff =
+            scoreFormatAndYearAlignment(b, contentType, query, releaseYear) -
+            scoreFormatAndYearAlignment(a, contentType, query, releaseYear);
+          if (alignDiff !== 0) return alignDiff;
+          return (b.episodesCount ?? 0) - (a.episodesCount ?? 0);
+        });
 
       let added = 0;
       for (const item of playlistRescues) {
@@ -1299,7 +2125,7 @@ export function ensureBalancedMultiSourceResults(params: {
         .filter((c) => c.platform === 'vk' && !seenUrls.has(normalizeUrlKey(c.url)))
         .map((c) => ({
           item: c,
-          score: scoreDirectVideoRelevance(c, tokenGroups, requestedSeason, contentType, query),
+          score: scoreDirectVideoRelevance(c, tokenGroups, requestedSeason, contentType, query, releaseYear),
         }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score);
@@ -1333,7 +2159,7 @@ export function ensureBalancedMultiSourceResults(params: {
         .filter((c) => isIndividualEpisode(c) && !seenUrls.has(normalizeUrlKey(c.url)))
         .map((c) => ({
           item: c,
-          score: scoreDirectVideoRelevance(c, tokenGroups, requestedSeason, contentType, query),
+          score: scoreDirectVideoRelevance(c, tokenGroups, requestedSeason, contentType, query, releaseYear),
         }))
         .filter((x) => x.score > 0)
         .sort((a, b) => b.score - a.score);
@@ -1371,15 +2197,29 @@ export function ensureBalancedMultiSourceResults(params: {
   }
 
   if (contentType === 'series' && scope !== 'vk' && scope !== 'rutube') {
+    const sortByFormatAlignment = (items: VideoSearchResult[]) =>
+      [...items].sort(
+        (a, b) =>
+          scoreFormatAndYearAlignment(b, contentType, query, releaseYear) -
+          scoreFormatAndYearAlignment(a, contentType, query, releaseYear),
+      );
     const isPlaylistOrExtractor = (r: VideoSearchResult) =>
       (r.platform === 'rutube' && r.hasEpisodes && (r.episodesCount ?? 0) >= 2) ||
       (r.platform === 'web' && r.downloadableHint === 'extractor');
-    const multiEpisodePlaylists = cleaned.filter(isPlaylistOrExtractor);
+    const multiEpisodePlaylists = sortByFormatAlignment(cleaned.filter(isPlaylistOrExtractor));
     const directItems = cleaned.filter((r) => !isPlaylistOrExtractor(r));
-    const allEpsVk = directItems.filter((r) => r.platform === 'vk' && isAllEpisodesCollection(r));
-    const allEpsOther = directItems.filter((r) => r.platform !== 'vk' && isAllEpisodesCollection(r));
-    const singleVk = directItems.filter((r) => r.platform === 'vk' && !isAllEpisodesCollection(r));
-    const singleOther = directItems.filter((r) => r.platform !== 'vk' && !isAllEpisodesCollection(r));
+    const allEpsVk = sortByFormatAlignment(
+      directItems.filter((r) => r.platform === 'vk' && isAllEpisodesCollection(r)),
+    );
+    const allEpsOther = sortByFormatAlignment(
+      directItems.filter((r) => r.platform !== 'vk' && isAllEpisodesCollection(r)),
+    );
+    const singleVk = sortByFormatAlignment(
+      directItems.filter((r) => r.platform === 'vk' && !isAllEpisodesCollection(r)),
+    );
+    const singleOther = sortByFormatAlignment(
+      directItems.filter((r) => r.platform !== 'vk' && !isAllEpisodesCollection(r)),
+    );
     return [...multiEpisodePlaylists, ...allEpsVk, ...allEpsOther, ...singleVk, ...singleOther];
   }
 
@@ -1419,15 +2259,72 @@ export function ensureBalancedMultiSourceResults(params: {
   return cleaned;
 }
 
+/**
+ * Detects whether the user's latest reply in «Диалог с GigaChat» explicitly selected a concrete title
+ * (e.g. clicking/typing "Монолог фармацевта 3 сезон. Часть 1" after GigaChat offered it),
+ * as opposed to asking an exploratory question ("а что уже вышло?") or narrowing a broad genre ("китайские дорамы про киберспорт").
+ */
+export function isDialogueTitleSelection(
+  answer: string,
+  shownTitles?: string[],
+  question?: string,
+): boolean {
+  const trimmed = answer.trim();
+  if (trimmed.length < 3 || trimmed.includes('?')) return false;
+
+  // Reject exploratory questions, rejections, and generic genre/voiceover filters
+  if (
+    /(?:не\s+то|покажи|друг(?:ое|ой|ие)|что\s+(?:уже\s+)?вышл|какие|ещ[её]\s+вариант|список|подбери|посоветуй|похож|только\s+с\s+русск|китайские\s+дорам|корейские\s+дорам|японские\s+дорам|про\s+киберспорт|про\s+геймер|с\s+романтик|без\s+романтик)/i.test(
+      trimmed,
+    )
+  ) {
+    return false;
+  }
+
+  const answerNorm = normalizeTitleKey(trimmed);
+  if (answerNorm.length < 3) return false;
+
+  // 1. Direct match against one of the titles GigaChat previously offered
+  if (Array.isArray(shownTitles) && shownTitles.length > 0) {
+    for (const rawTitle of shownTitles) {
+      const titleNorm = normalizeTitleKey(rawTitle);
+      if (titleNorm.length < 3) continue;
+      if (
+        answerNorm === titleNorm ||
+        answerNorm.includes(titleNorm) ||
+        titleNorm.includes(answerNorm)
+      ) {
+        return true;
+      }
+    }
+  }
+
+  // 2. User directly answered a "which title/season/part do you want to watch?" prompt with a concrete season/part pick
+  if (
+    question &&
+    /(?:что\s+именно\s+вы\s+хотите|какой\s+вариант|какую\s+часть|какой\s+сезон|выберите)/i.test(
+      question,
+    ) &&
+    /(?:\d+\s*сезон|часть\s*\d+|part\s*\d+|сезон\s*\d+)/i.test(answerNorm)
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export interface GigaChatDeepSearchOptions {
   depth?: number;
   excludeUrls?: string[];
+  clarifications?: SearchClarificationTurn[];
+  selectedTitle?: SelectedTitlePick;
   onProgress?: (event: SearchProgressEvent) => void;
   deps?: {
     callChat?: typeof callGigaChatCompletion;
     collectCandidates?: typeof collectRawCandidatesForDeepSearch;
     discoverOpenWeb?: typeof searchOpenWebForMedia;
     reconEntity?: typeof researchEntityViaSearchEngine;
+    enrichSuggestions?: typeof enrichTitleSuggestionsWithMedia;
   };
 }
 
@@ -1465,6 +2362,64 @@ export async function suggestTitlesWithGigaChat(
 }
 
 /**
+ * Verifies up to 12 Rutube videos & playlists in parallel against Rutube's live play-options
+ * endpoint and drops any paywalled (START / PREMIER / common_subscription) or copyright/VPN
+ * geo-blocked (blocking_rule) items before returning results to the user.
+ */
+export async function filterPlayableRutubeResults(
+  results: VideoSearchResult[],
+): Promise<VideoSearchResult[]> {
+  if (results.length === 0) return results;
+
+  const rutubeIndices: number[] = [];
+  for (let i = 0; i < results.length; i += 1) {
+    if (results[i].platform === 'rutube') {
+      rutubeIndices.push(i);
+    }
+  }
+  if (rutubeIndices.length === 0) return results;
+
+  const dropSet = new Set<number>();
+  const toProbe: Array<{ idx: number; item: VideoSearchResult }> = [];
+
+  for (const idx of rutubeIndices) {
+    const item = results[idx];
+    if (isRutubePaywallChannel(item.channel)) {
+      dropSet.add(idx);
+      continue;
+    }
+    if (toProbe.length < 12) {
+      toProbe.push({ idx, item });
+    }
+  }
+
+  if (toProbe.length > 0) {
+    await Promise.all(
+      toProbe.map(async ({ idx, item }) => {
+        try {
+          const playlistId = extractRutubePlaylistId(item.url);
+          if (playlistId) {
+            const ok = await checkRutubePlaylistPlayable(playlistId);
+            if (!ok) dropSet.add(idx);
+            return;
+          }
+          const videoId = extractRutubeId(item.url);
+          if (videoId) {
+            const ok = await checkRutubeVideoPlayable(videoId);
+            if (!ok) dropSet.add(idx);
+          }
+        } catch {
+          // On transient probe errors, keep the item rather than dropping everything
+        }
+      }),
+    );
+  }
+
+  if (dropSet.size === 0) return results;
+  return results.filter((_, idx) => !dropSet.has(idx));
+}
+
+/**
  * Quality-first Deep Search powered by Live Web Reconnaissance + GigaChat:
  * 0. Stage 0 Web Recon: queries live search engine (Wikipedia/Kinopoisk/Shikimori/IMDB) BEFORE planning
  *    so GigaChat knows for a fact whether the title is a TV series, movie, anime, cartoon, or regular video.
@@ -1492,9 +2447,24 @@ export async function searchVideosWithGigaChat(
     (isMockedRun
       ? async (): Promise<EntityReconResult> => ({ facts: [] })
       : researchEntityViaSearchEngine);
+  const enrichSuggestions =
+    options.deps?.enrichSuggestions ??
+    (isMockedRun
+      ? async (cards: TitleSuggestionCard[]): Promise<TitleSuggestionCard[]> => cards
+      : enrichTitleSuggestionsWithMedia);
   const emit = options.onProgress ?? (() => {});
 
   const depth = Math.max(1, Math.min(5, options.depth ?? 1));
+  const clarifications = (options.clarifications ?? []).filter(
+    (c) => c.answer.trim().length > 0,
+  );
+  const selectedTitle = options.selectedTitle?.title?.trim()
+    ? options.selectedTitle
+    : undefined;
+  const isExactSelectedTitle = Boolean(selectedTitle);
+  const clarifiedQueryContext = buildClarifiedQueryContext(query, clarifications);
+  const isInitialBroadQuery = !isExactSelectedTitle && isBroadOrAmbiguousQuery(query);
+
   const excludeSet = new Set<string>(
     (options.excludeUrls ?? []).map((u) => normalizeUrlKey(u)),
   );
@@ -1503,7 +2473,7 @@ export async function searchVideosWithGigaChat(
   let totalPromptTokens = 0;
   let totalOutputTokens = 0;
   let totalTokensSum = 0;
-  let usedModel = GIGACHAT_MODEL;
+  let usedModel = getGigaChatModelChain()[0];
 
   const accumulateUsage = (res: GigaChatCompletionResult) => {
     totalPromptTokens += res.promptTokens;
@@ -1520,11 +2490,40 @@ export async function searchVideosWithGigaChat(
     title:
       depth > 1
         ? `Раунд ${depth}: сверяем данные о тайтле через поисковик`
-        : 'Разведка в поисковике: определяем что это за тайтл',
-    detail: `Проверяем «${query}» по Википедии и Кинопоиску, чтобы точно узнать — это сериал, фильм, аниме или ролик…`,
+        : isExactSelectedTitle
+          ? `Уточняем альтернативные названия для «${selectedTitle!.title}»`
+          : clarifications.length > 0
+            ? 'Учитываем историю диалога и проверяем тайтлы в сети'
+            : 'Разведка в поисковике: определяем что это за тайтл',
+    detail: isExactSelectedTitle
+      ? `Ищем официальные и альтернативные названия «${selectedTitle!.title}», чтобы найти максимум серий…`
+      : `Проверяем «${clarifiedQueryContext}» по Википедии и Кинопоиску, чтобы точно узнать — это сериал, дорама, фильм или аниме…`,
   });
 
-  const recon = await reconEntity(query).catch((): EntityReconResult => ({ facts: [] }));
+  const latestTurn =
+    clarifications.length > 0 ? clarifications[clarifications.length - 1] : undefined;
+  const latestClarificationAnswer = latestTurn ? latestTurn.answer.trim() : '';
+  const isDialogueTitleChoice = Boolean(
+    !isExactSelectedTitle &&
+      latestTurn &&
+      isDialogueTitleSelection(latestClarificationAnswer, latestTurn.shownTitles, latestTurn.question),
+  );
+  const isLockedTitleChoice = isExactSelectedTitle || isDialogueTitleChoice;
+  const lockedTitleLabel = isExactSelectedTitle
+    ? selectedTitle!.title
+    : isDialogueTitleChoice
+      ? latestClarificationAnswer
+      : '';
+
+  const reconQuery = isExactSelectedTitle
+    ? selectedTitle!.title
+    : isDialogueTitleChoice
+      ? latestClarificationAnswer
+      : deriveEffectiveClarifiedReconQuery(query, clarifications);
+
+  const recon = await reconEntity(reconQuery).catch(
+    (): EntityReconResult => ({ facts: [] }),
+  );
   const reconFactsBlock =
     recon.facts.length > 0
       ? recon.facts
@@ -1540,7 +2539,7 @@ export async function searchVideosWithGigaChat(
 
   if (!isMockedRun) {
     console.info(
-      `[GigaChat Deep Search] Stage 0 Recon (${query}): typeHint=${recon.inferredTypeHint ?? 'none'}, facts=${recon.facts.length}, dossier=${reconDossier ? reconDossier.slice(0, 120) : 'none'}`,
+      `[GigaChat Deep Search] Stage 0 Recon (${clarifiedQueryContext}): typeHint=${recon.inferredTypeHint ?? 'none'}, facts=${recon.facts.length}, dossier=${reconDossier ? reconDossier.slice(0, 120) : 'none'}`,
     );
   }
 
@@ -1550,15 +2549,17 @@ export async function searchVideosWithGigaChat(
     step: 2,
     totalSteps,
     title: recon.inferredTypeHint
-      ? `Справка найдена: ${mediaTypeLabel(recon.inferredTypeHint)} · GigaChat изучает детали`
+      ? `Справка найдена: ${mediaTypeLabel(recon.inferredTypeHint)} · GigaChat подбирает варианты`
       : depth > 1
         ? `Раунд ${depth}: GigaChat планирует углублённый поиск`
-        : 'GigaChat изучает найденную справку о запросе',
-    detail: reconDossier
-      ? `Изучили досье: ${reconDossier.slice(0, 140)}… Формируем критерии отбора и запросы к площадкам.`
-      : recon.facts.length > 0
-        ? `Получено ${recon.facts.length} фактов из поисковика — составляем критерии отбора и глубокие запросы…`
-        : 'Определяем точный тип контента, оригинальное название и формируем глубокие поисковые запросы…',
+        : 'GigaChat анализирует запрос и подбирает варианты',
+    detail: isInitialBroadQuery
+      ? 'Подбираем реальные тайтлы с описаниями, уточняющий вопрос и широкие запросы к площадкам…'
+      : reconDossier
+        ? `Изучили досье: ${reconDossier.slice(0, 140)}… Формируем варианты, описание и запросы к площадкам.`
+        : recon.facts.length > 0
+          ? `Получено ${recon.facts.length} фактов из поисковика — определяем точные названия и запросы…`
+          : 'Определяем точный тип контента, официальное название, варианты и запросы к видеоплощадкам…',
     mediaType: recon.inferredTypeHint,
     mediaTypeLabel: recon.inferredTypeHint ? mediaTypeLabel(recon.inferredTypeHint) : undefined,
   });
@@ -1572,114 +2573,413 @@ export async function searchVideosWithGigaChat(
           ? 'видео на VK Видео'
           : scope === 'rutube'
             ? 'видео и плейлисты на Rutube'
-            : 'любой контент (сериал, фильм, мультфильм, аниме, обычное видео или клип)';
+            : 'любой контент (сериал, дорама, фильм, мультфильм, аниме, обычное видео или клип)';
 
   const depthInstruction =
     depth > 1
-      ? `ЭТО УГЛУБЛЁННЫЙ РАУНД №${depth}: пользователь нажал «Искать дальше», потому что предыдущие результаты его не устроили (уже показано ${excludeSet.size} ссылок). Придумай ДРУГИЕ поисковые запросы: конкретные озвучки (LostFilm, Кубик в Кубе, ТВ-3, AniLibria), плейлисты Rutube, оригинальное английское название.`
+      ? `ЭТО УГЛУБЛЁННЫЙ РАУНД №${depth}: пользователь нажал «Искать дальше», потому что предыдущие результаты его не устроили (уже показано ${excludeSet.size} ссылок). Придумай ДРУГИЕ поисковые запросы: конкретные озвучки (LostFilm, Кубик в Кубе, SoftBox, AniLibria), плейлисты Rutube, оригинальное название.`
       : '';
 
+  const clarificationsBlock =
+    clarifications.length > 0
+      ? [
+          'История диалога и уточнений пользователя (ВЫСШИЙ ПРИОРИТЕТ — строго следуй последнему уточнению):',
+          ...clarifications.map((turn, idx) => {
+            const shown =
+              turn.shownTitles && turn.shownTitles.length > 0
+                ? `\n   Показанные ранее тайтлы: ${turn.shownTitles.slice(0, 5).join(', ')}`
+                : '';
+            return `${idx + 1}. Вопрос GigaChat: ${turn.question}${shown}\n   Ответ пользователя: ${turn.answer}`;
+          }),
+        ].join('\n')
+      : '';
+
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const latestReconBlock = [
+    `Текущая дата: ${todayIso}`,
+    recon.resolvedTitles && recon.resolvedTitles.length > 0
+      ? `Вероятные официальные названия из интернета: ${recon.resolvedTitles.slice(0, 5).join(', ')}`
+      : '',
+    recon.inferredTypeHint
+      ? `Предварительный сигнал поисковика по энциклопедиям: ${mediaTypeLabel(recon.inferredTypeHint)} (${recon.inferredTypeHint})`
+      : '',
+    recon.releaseHint?.note
+      ? `Статус выхода по данным ${recon.releaseHint.sourceLabel || 'баз данных'}: ${recon.releaseHint.note}`
+      : '',
+    reconDossier
+      ? `\nДосье из Википедии (точная справка о произведении):\n${reconDossier}`
+      : '',
+    reconFactsBlock
+      ? `\nФакты из поисковика (Shikimori / Википедия / Кинопоиск / базы кино):\n${reconFactsBlock}`
+      : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  const stage1DialogueMessages = buildGigaChatDialogueMessages({
+    query,
+    scopeHint,
+    clarifications,
+    latestReconBlock,
+  });
+
   const intentRes = await callChat({
-    temperature: depth > 1 ? 0.25 : 0.1,
-    maxTokens: 540,
-    timeoutMs: 25_000,
+    temperature: depth > 1 ? 0.25 : 0.15,
+    maxTokens: 2000,
+    timeoutMs: 42_000,
     messages: [
       {
         role: 'system',
         content: [
-          'Ты старший редактор-исследователь по кино, телесериалам, аниме, мультфильмам и онлайн-видео (уровень Кинопоиска, IMDb и Shikimori).',
-          'Приложение «Кадр» ищет видео и плейлисты, которые можно смотреть и скачивать БЕЗ РЕКЛАМЫ прямо внутри приложения (VK Видео, Rutube и плейлисты Rutube, AniLibria, AnimeVost, YummyAnime, Anime365, AnimeGO и др.).',
-          'КАЧЕСТВО И ТОЧНОСТЬ ВАЖНЕЕ СКОРОСТИ. Сначала изучи «Досье» и «Факты из поисковика», затем верни стратегию поиска.',
+          'Ты старший редактор-исследователь по кино, сериалам, дорамам (Корея/Китай/Япония), аниме, мультфильмам и онлайн-видео (уровень Кинопоиска, IMDb, MyDramaList и Shikimori).',
+          'Приложение «Кадр» ищет видео и плейлисты БЕЗ РЕКЛАМЫ (VK Видео, Rutube и плейлисты Rutube, AniLibria, AnimeVost, YummyAnime, Anime365, AnimeGO и др.), а ПЕРЕД видео показывает пользователю карточки реальных вариантов с описанием и кадрами, плюс ведёт полноценный многошаговый диалог с уточнениями.',
+          'КАЧЕСТВО, ТОЧНОСТЬ И ПОНИМАНИЕ КОНТЕКСТА ДИАЛОГА ВАЖНЕЕ СКОРОСТИ.',
           '',
-          'Верни СТРОГО валидный JSON без пояснений и markdown:',
+          'Верни СТРОГО валидный JSON без пояснений, комментариев и markdown (НИКОГДА не используй двойные кавычки " внутри строковых значений — используй только «ёлочки»):',
           '{',
-          '  "contentType": "series | movie | anime | cartoon | video | music",',
-          '  "canonicalTitle": "точное официальное русское название РЕАЛЬНОГО произведения (сохрани номер сезона/серии, если пользователь его указал)",',
-          '  "originalTitle": "оригинальное (английское/японское) название если есть, иначе пустая строка",',
-          '  "releaseYear": "год или годы выхода, например 2008-2015 или 2016 (или пустая строка)",',
-          '  "seasonsInfo": "кратко количество сезонов для сериала/аниме, например 7 сезонов (или пустая строка)",',
-          '  "didYouMean": ["если в запросе опечатка, ошибка или СМЕШАНЫ ДВА РАЗНЫХ НАЗВАНИЯ — верни 2-4 РЕАЛЬНЫХ существующих названия; если написано верно — []"],',
-          '  "searchQueries": ["3 точных запроса для поиска на VK Видео, Rutube и аниме-площадках (русское название + сезон, оригинальное название, вариант с «все серии» или годом)"],',
-          '  "webQueries": ["2-3 точных запроса для поиска плейлистов Rutube и прямых встроенных плееров"],',
-          '  "mustHave": "чётко по досье: ключевые признаки именно ЭТОГО произведения (страна, годы, актёры/герои, формат)",',
-          '  "exclude": "чётко: какие похожие чужие названия, стримы/реакции, саундтреки, обзоры и трейлеры нужно СТРОГО отсеивать"',
+          '  "contentType": "series",',
+          '  "isBroadQuery": true,',
+          '  "canonicalTitle": "точное официальное русское название главного РЕАЛЬНОГО произведения (для широкого запроса — самый популярный подходящий тайтл)",',
+          '  "originalTitle": "оригинальное (английское/китайское/корейское/японское) название если есть, иначе пустая строка",',
+          '  "releaseYear": "год или годы выхода, например 2019 или 2008-2015",',
+          '  "seasonsInfo": "кратко сезоны/серии, например 40 серий или 3 сезона",',
+          '  "releaseStatus": "released | ongoing | not_released | unknown (для широкого тематического запроса ставь пустую строку)",',
+          '  "releaseStatusNote": "1 короткое точное предложение на русском о статусе выхода КОНКРЕТНОГО тайтла/сезона на текущую дату (вышел полностью / выходит сейчас, доступно N из M серий / ещё не вышел, дата релиза такая-то / дата выхода пока неизвестна). Опирайся СТРОГО на факты из разведки (Shikimori/Википедия/Кинопоиск) и НЕ выдумывай даты!",',
+          '  "didYouMean": ["2-5 РЕАЛЬНЫХ названий произведений на русском при опечатке, неоднозначности или широком запросе; НИКОГДА не пиши Википедия/Кинопоиск и НИКОГДА не вставляй имена актёров, режиссёров или персонажей"],',
+          '  "titleSuggestions": [',
+          '    {',
+          '      "title": "точное русское название реального фильма/сериала/дорамы/аниме",',
+          '      "originalTitle": "оригинальное название (латиницей/английское)",',
+          '      "contentType": "series",',
+          '      "year": "2019",',
+          '      "country": "Китай",',
+          '      "episodesInfo": "40 серий",',
+          '      "description": "живое понятное описание сюжета на русском (2 коротких предложения, до 180 символов, без двойных кавычек)",',
+          '      "matchReason": "почему подходит под запрос (5-8 слов)",',
+          '      "searchQuery": "чистый поисковый запрос без лишнего года для кнопки Найти видео и серии (например Аватар короля дорама)"',
+          '    }',
+          '  ],',
+          '  "clarification": {',
+          '    "question": "короткий умный уточняющий вопрос пользователю на русском (или null, если запрос уже предельно точный и однозначный)",',
+          '    "options": [',
+          '      {"label": "короткий вариант (2-5 слов)", "answer": "полный ответ для уточнения поиска", "hint": "пояснение 3-6 слов"}',
+          '    ]',
+          '  },',
+          '  "searchQueries": ["до 6 чистых запросов БЕЗ лишнего года для поиска на VK Видео, Rutube и аниме-площадках"],',
+          '  "webQueries": ["до 4 точных запросов для поиска плейлистов Rutube и прямых встроенных плееров"],',
+          '  "mustHave": "ключевые признаки нужного произведения/жанра",',
+          '  "exclude": "какие чужие произведения, подборки топ-10, стримы, обзоры и трейлеры нужно отсеивать"',
           '}',
           '',
+          'Допустимые значения "contentType": "series", "movie", "anime", "cartoon", "video", "music".',
+          'Допустимые значения "isBroadQuery": true или false.',
+          'Допустимые значения "releaseStatus": "released" (вышел полностью), "ongoing" (выходит, вышли не все серии), "not_released" (ещё не вышел / анонс), "unknown" (неизвестно, когда выйдет или не анонсирован).',
+          '',
           'ЖЕЛЕЗНЫЕ ПРАВИЛА:',
-          '1. ЗАПРОСЫ В СВОБОДНОЙ ФОРМЕ (описание сюжета/героя/эпохи, например «сериал с шерлоком холмсом современный» или «аниме про девушку в аптеке»): ОБЯЗАТЕЛЬНО опирайся на «Досье» и «Факты из поисковика», чтобы назвать ТОЧНОЕ ОФИЦИАЛЬНОЕ название реального произведения (например "canonicalTitle": "Шерлок", "originalTitle": "Sherlock", "didYouMean": ["Шерлок", "Элементарно"]). НИКОГДА не дописывай в "canonicalTitle" пояснения в скобках, прилагательные или годы вроде «Шерлок (современный)» или «Шерлок (2010)» — пиши строго чистое официальное название!',
-          '2. ОПЕЧАТКИ И СМЕШАННЫЕ НАЗВАНИЯ: НИКОГДА не выдумывай несуществующий фильм! Если пользователь смешал два названия (например «тиокеанский горизонт» или «глубоководный рубеж»), такого фильма НЕТ — в "didYouMean" ОБЯЗАТЕЛЬНО верни оба реальных фильма: ["Тихоокеанский рубеж", "Глубоководный горизонт"], а в "canonicalTitle" поставь наиболее вероятный РЕАЛЬНЫЙ фильм (например «Тихоокеанский рубеж»).',
-          '3. Если в «Досье» или «Фактах» указано «телесериал», «сериал», «сезонов», «серий», «TV Series» — ВСЕГДА ставь "contentType": "series"!',
-          '4. Если в фактах «аниме», «аниме-сериал», «манга», «ранобэ» — ставь "contentType": "anime".',
-          '5. Если в фактах «мультфильм» / «мультсериал» — ставь "contentType": "cartoon".',
-          '6. Если пользователь ищет обзор, гайд, урок, интервью, подкаст, рецепт, стрим, прохождение игры — ставь "contentType": "video".',
-          '7. Для "series", "cartoon" (мультсериалов) и "anime" включай в "searchQueries" как поиск «все серии», так и поиск по отдельным сериям («<название> 1 серия»), а в "webQueries" — запросы на плейлисты Rutube (например «Шерлок rutube плейлист все серии»).',
+          '1. ШИРОКИЕ И ТЕМАТИЧЕСКИЕ ЗАПРОСЫ («дорама про геймеров», «аниме про повара», «фильм про космос», «комедия на вечер»):',
+          '   - ВСЕГДА ставь "isBroadQuery": true (пока пользователь не выбрал один конкретный тайтл).',
+          '   - СТРОГО ЗАПРЕЩЕНО ВЫДУМЫВАТЬ несуществующие названия или приписывать реальным сериалам выдуманный сюжет! (Например, «Лунные влюблённые / Moon Lovers» — это историческая мелодрама, а НЕ дорама про геймеров; НИКОГДА не выдумывай несуществующие дорамы вроде «Рукопожатие»!). Возвращай ТОЛЬКО реально вышедшие известные произведения с точным сюжетом (например для «дорама про геймеров»: «Влюбиться в твою улыбку» (2021), «Аватар короля» (2019), «Лёгкая улыбка покоряет мир» (2016), «Вперёд, кальмар!» (2019), «Перекрёстный огонь» (2020), «Воспоминания об Альгамбре» (2018)).',
+          '   - ВСЕГДА верни 4–5 лучших РЕАЛЬНЫХ тайтлов в "titleSuggestions" и для КАЖДОГО укажи его НАСТОЯЩИЙ "contentType" (аниме вроде «Нет игры — нет жизни» — это "anime", а НЕ "series"!).',
+          '   - ВСЕГДА задай полезный "clarification" с 3–4 вариантами (например: киберспорт + романтика / чистый киберспорт без романтики / Китай / Южная Корея).',
+          '   - В "searchQueries" верни 5–6 РАЗНЫХ запросов по этим реальным названиям.',
+          '2. НЕ ВЫБРАСЫВАЙ ВАЖНЫЕ СЛОВА ИЗ НАЗВАНИЯ! Если пользователь написал «Аватар король» — это «Аватар короля» (Quan Zhi Gao Shou), НИКОГДА не превращай это в фильм «Аватар»!',
+          '3. НЕСКОЛЬКО ЭКРАНИЗАЦИЙ / НЕОДНОЗНАЧНЫЕ НАЗВАНИЯ (например «Аватар короля» — есть и китайская дорама 2019 года, и аниме/дунхуа 2017–2024; «Шерлок» — BBC 2010, советский):',
+          '   - Верни в "titleSuggestions" 2–4 реальных варианта (дораму с "contentType":"series" и аниме с "contentType":"anime" отдельно!).',
+          '   - Задай короткий уточняющий вопрос в "clarification".',
+          isLockedTitleChoice
+            ? [
+                `РЕЖИМ ТОЧНОГО ВЫБОРА ТАЙТЛА (ВЫСШИЙ ПРИОРИТЕТ): пользователь УЖЕ выбрал конкретное произведение «${lockedTitleLabel}»${selectedTitle?.originalTitle ? ` (${selectedTitle.originalTitle})` : ''}${selectedTitle?.year ? `, ${selectedTitle.year}` : ''}${selectedTitle?.contentType ? `, формат: ${mediaTypeLabel(selectedTitle.contentType)} (${selectedTitle.contentType})` : ''}.`,
+                '   - НЕ предлагай другие похожие произведения и НЕ задавай уточняющий вопрос!',
+                '   - ОБЯЗАТЕЛЬНО верни "isBroadQuery": false, "titleSuggestions": [], "didYouMean": [], "clarification": null.',
+                '   - В "canonicalTitle" укажи точное официальное русское название именно этого произведения (включая российское прокатное название с двоеточием, если оно есть, например «Киберкраш: Влюбиться в твою улыбку»), в "originalTitle" — точное оригинальное/английское название (например «Falling Into Your Smile»).',
+                '   - Сосредоточь ВСЕ 6 "searchQueries" и 4 "webQueries" исключительно на поиске серий, полных сезонов и плейлистов именно ЭТОГО произведения (русское название, короткое подназвание, «все серии», «1 серия», оригинальное английское название).',
+              ].join('\n')
+            : '4. ДАЖЕ ДЛЯ КОНКРЕТНОГО НАЗВАНИЯ верни 1–3 карточки в "titleSuggestions" (само произведение + если есть альтернативная экранизация или близкий сиквел), чтобы пользователь увидел краткое описание и кадры ПЕРЕД видео.',
+          '5. ТОЧНАЯ КЛАССИФИКАЦИЯ ФОРМАТА:',
+          '   - ДОРАМА / ЛАКОРН / K-DRAMA / C-DRAMA с живыми актёрами — ВСЕГДА "contentType": "series" (НИКОГДА не "movie"!).',
+          '   - АНИМЕ / ДУНХУА / экранизации манги, манхвы и ранобэ («Соло левелинг» = «Поднятие уровня в одиночку» / «Solo Leveling», «Монолог фармацевта», «Нет игры — нет жизни», «Магическая битва», «Атака титанов» и т.д.) — ВСЕГДА "contentType": "anime" (НИКОГДА не "series"!). Если пользователь написал транслитом «Соло левелинг 2 сезон», обязательно укажи canonicalTitle «Поднятие уровня в одиночку», originalTitle «Solo Leveling», и включи в searchQueries и «Поднятие уровня в одиночку 2 сезон», и «Solo Leveling 2 сезон», и «Соло левелинг 2 сезон»!',
+          '6. СТАТУС ВЫХОДА: для конкретного тайтла или сезона ОБЯЗАТЕЛЬНО оцени по данным разведки (Shikimori / Википедия / Кинопоиск) и текущей дате, вышел ли он полностью ("released"), выходит прямо сейчас не полностью ("ongoing"), ещё не вышел ("not_released") или дата выхода неизвестна ("unknown"). НИКОГДА не придумывай дату премьеры, если её нет в разведке — честно ставь "unknown" и пиши, что точная дата выхода пока неизвестна.',
+          '7. ЗАПРЕЩЕНО писать в "canonicalTitle", "didYouMean" и "titleSuggestions" названия сайтов, общие слова («Википедия», «Кинопоиск», «Геймеры», «Киберспорт», «Дорама»), ИМЕНА АКТЁРОВ ИЛИ ПЕРСОНАЖЕЙ, а также пояснения в скобках вроде «Шерлок (современный)».',
+          '8. Для сериалов/дорам/аниме/мультсериалов включай в "searchQueries" чистые запросы БЕЗ года (русское название, короткое подназвание если есть двоеточие, «все серии», «1 серия», оригинальное название), а в "webQueries" — «rutube плейлист все серии».',
+          '9. ПАМЯТЬ ДИАЛОГА И ВЫСШИЙ ПРИОРИТЕТ УТОЧНЕНИЙ! Тебе передана реальная история переписки. ПОСЛЕДНЕЕ сообщение пользователя имеет ВЫСШИЙ приоритет: оно может сузить подборку, переключить формат (с дорамы на аниме или фильм), назвать детали или отвергнуть уже показанные варианты («не то», «другое»).',
+          '10. ФОРМАТ JSON: строго валидный JSON, НИКАКИХ прямых кавычек " внутри строк (только «ёлочки»)!',
           depthInstruction,
         ]
           .filter(Boolean)
           .join('\n'),
       },
-      {
-        role: 'user',
-        content: [
-          `Фильтр площадок: ${scopeHint}`,
-          `Запрос пользователя: ${query}`,
-          recon.resolvedTitles && recon.resolvedTitles.length > 0
-            ? `Вероятные официальные названия из интернета: ${recon.resolvedTitles.slice(0, 4).join(', ')}`
-            : '',
-          recon.inferredTypeHint
-            ? `Предварительный сигнал поисковика по энциклопедиям: ${mediaTypeLabel(recon.inferredTypeHint)} (${recon.inferredTypeHint})`
-            : '',
-          reconDossier
-            ? `\nДосье из Википедии (точная справка о произведении):\n${reconDossier}`
-            : '',
-          reconFactsBlock
-            ? `\nФакты из поисковика (Википедия / Кинопоиск / базы кино):\n${reconFactsBlock}`
-            : '',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      },
+      ...stage1DialogueMessages,
     ],
   });
   accumulateUsage(intentRes);
 
+  if (!isMockedRun && !extractJsonObject(intentRes.content)) {
+    console.warn(
+      `[GigaChat Deep Search] Stage 1 JSON parse failed (len=${intentRes.content.length}): ${intentRes.content.slice(0, 320)}`,
+    );
+  }
+
   const intent = parseGigaChatIntent(intentRes.content, query, scope);
 
-  // If the user wrote a free-form natural-language description and web recon resolved a concrete title,
-  // prevent the model from keeping descriptive filler as canonicalTitle (which would reject all real videos).
+  // Hard enforcement for exact title picks (either clicking "Найти видео и серии" on a TitleSuggestionCard
+  // OR explicitly picking one of the offered titles in the GigaChat dialogue):
+  // never re-show similar title cards or redundant "что именно вы хотите посмотреть?" questions!
+  if (isLockedTitleChoice) {
+    intent.isBroadQuery = false;
+    intent.titleSuggestions = [];
+    intent.clarification = undefined;
+    intent.didYouMean = [];
+    if (selectedTitle) {
+      if (selectedTitle.contentType && !detectExplicitContentTypeOverride(latestClarificationAnswer)) {
+        intent.contentType = selectedTitle.contentType;
+      }
+      if (!intent.originalTitle && selectedTitle.originalTitle) {
+        intent.originalTitle = sanitizeCanonicalTitle(selectedTitle.originalTitle);
+      }
+      if (!intent.releaseYear && selectedTitle.year) {
+        intent.releaseYear = selectedTitle.year;
+      }
+    }
+  }
+
+  // Anime Recon Safeguard: if live Shikimori/Wikipedia recon confirmed this work is an ANIME
+  // (e.g. "Соло левелинг 2 сезон" -> "Поднятие уровня в одиночку") and the user did NOT ask for
+  // a live-action dorama/movie/series, prevent GigaChat from misclassifying it as "series" (which blocks anime platforms!).
+  const userAskedLiveAction =
+    /(?:дорам|dorama|kdrama|cdrama|лакорн|с\s+живыми\s+акт|игровой\s+сериал|фильм\s+с\s+акт)/i.test(
+      `${query} ${latestClarificationAnswer}`,
+    ) ||
+    selectedTitle?.contentType === 'series' ||
+    selectedTitle?.contentType === 'movie';
   if (
+    !userAskedLiveAction &&
+    recon.inferredTypeHint === 'anime' &&
+    intent.contentType !== 'anime' &&
+    scope !== 'movies' &&
+    !detectExplicitContentTypeOverride(latestClarificationAnswer)
+  ) {
+    intent.contentType = 'anime';
+    if (
+      recon.resolvedTitles?.[0] &&
+      normalizeTitleKey(intent.canonicalTitle) === normalizeTitleKey(query)
+    ) {
+      intent.canonicalTitle = recon.resolvedTitles[0];
+    }
+  }
+
+  // Stage 1B recovery: on broad/thematic live queries, if Stage 1 returned 0 titleSuggestions
+  // or missed clarification (e.g. malformed/compact LLM output), run one fast focused call
+  // dedicated strictly to visual pick cards + clarifying question + concrete title searchQueries.
+  if (
+    !isMockedRun &&
+    !isLockedTitleChoice &&
+    intent.isBroadQuery &&
+    (intent.titleSuggestions.length === 0 || !intent.clarification)
+  ) {
+    try {
+      const recoveryDialogueMessages = buildGigaChatDialogueMessages({
+        query,
+        scopeHint,
+        clarifications,
+        latestReconBlock: `Категория: ${mediaTypeLabel(intent.contentType)}`,
+      });
+      const recoveryRes = await callChat({
+        temperature: 0.15,
+        maxTokens: 1100,
+        timeoutMs: 28_000,
+        messages: [
+          {
+            role: 'system',
+            content: [
+              'Ты эксперт по кино, сериалам, дорамам и аниме (уровень Кинопоиска и MyDramaList).',
+              'СТРОГО ЗАПРЕЩЕНО выдумывать несуществующие названия! Указывай ТОЛЬКО реально существующие известные произведения с реальными названиями и годами.',
+              'Верни СТРОГО валидный JSON без пояснений и без двойных кавычек внутри текстов (используй «ёлочки»):',
+              '{',
+              '  "titleSuggestions": [',
+              '    {"title": "точное русское название реального тайтла", "originalTitle": "оригинальное название", "contentType": "series", "year": "2021", "country": "Китай", "episodesInfo": "31 серия", "description": "короткое описание 1-2 предложения", "matchReason": "почему подходит", "searchQuery": "название дорама все серии"}',
+              '  ],',
+              '  "clarification": {',
+              '    "question": "короткий уточняющий вопрос пользователю",',
+              '    "options": [',
+              '      {"label": "короткий вариант", "answer": "полный ответ для уточнения", "hint": "пояснение"}',
+              '    ]',
+              '  }',
+              '}',
+              'ОБЯЗАТЕЛЬНО верни 4 реальных популярных тайтла в titleSuggestions и 3-4 варианта в clarification.options.',
+            ].join('\n'),
+          },
+          ...recoveryDialogueMessages,
+        ],
+      });
+      accumulateUsage(recoveryRes);
+      const recObj = extractJsonObject(recoveryRes.content);
+      if (recObj) {
+        const recoveredSuggestions = parseGigaChatTitleSuggestions(
+          recObj.titleSuggestions ?? recObj.recommendations ?? recObj.variants,
+          intent.contentType,
+        );
+        if (intent.titleSuggestions.length === 0 && recoveredSuggestions.length > 0) {
+          intent.titleSuggestions = recoveredSuggestions;
+          if (normalizeTitleKey(intent.canonicalTitle) === normalizeTitleKey(query)) {
+            intent.canonicalTitle = recoveredSuggestions[0].title;
+            intent.originalTitle = recoveredSuggestions[0].originalTitle;
+          }
+          const recQueries = recoveredSuggestions.map((s) => s.searchQuery || s.title);
+          intent.searchQueries = Array.from(
+            new Set([...recQueries, ...intent.searchQueries]),
+          ).slice(0, 6);
+          intent.webQueries = Array.from(
+            new Set([
+              ...recoveredSuggestions.slice(0, 3).map((s) => `${s.title} rutube плейлист все серии`),
+              ...intent.webQueries,
+            ]),
+          ).slice(0, 4);
+        }
+        const recoveredClarification = parseGigaChatClarification(
+          recObj.clarification ?? recObj.clarifyingQuestion,
+        );
+        if (!intent.clarification && recoveredClarification) {
+          intent.clarification = recoveredClarification;
+        }
+      }
+    } catch (recErr) {
+      console.warn('[GigaChat Deep Search] Stage 1B recovery failed:', recErr);
+    }
+  }
+
+  // Safeguard 1: Never allow GigaChat to drop distinguishing words or hijack a concrete multi-word query
+  // into a different franchise (e.g. "Аватар короля" must NOT collapse to "Аватар" OR become "Аватар: Легенда об Аанге"!),
+  // while preserving valid mixed-up title corrections (e.g. "глубоководный рубеж" -> "Глубоководный горизонт")
+  // AND NEVER reverting when the user has explicitly provided clarifications!
+  if (clarifications.length === 0 && !intent.isBroadQuery && !isFreeFormDescriptiveQuery(query)) {
+    const queryTokens = extractTitleTokens(query);
+    const confirmedReconTexts: string[] = [
+      ...(recon.resolvedTitles ?? []),
+      ...(recon.dossierSummary ? [recon.dossierSummary] : []),
+      ...recon.facts.map((f) => `${f.title} ${f.snippet ?? ''}`),
+    ];
+
+    if (isFranchiseHijackOfQuery(query, intent.canonicalTitle, confirmedReconTexts)) {
+      const poolCandidates: string[] = [
+        ...(recon.resolvedTitles ?? []),
+        ...intent.titleSuggestions.map((s) => s.title),
+        ...intent.didYouMean,
+      ].filter((c) => !isGenericEncyclopediaTitle(c));
+
+      const fullMatch = poolCandidates.find((cand) => {
+        const candNorm = normalizeTitleKey(cand);
+        return queryTokens.every((tok) => tokenMatchesText(tok, candNorm));
+      });
+
+      const previousCanonical = intent.canonicalTitle;
+      const prevCanonicalNorm = normalizeTitleKey(previousCanonical);
+      intent.canonicalTitle = fullMatch ? sanitizeCanonicalTitle(fullMatch) : query.trim();
+
+      if (normalizeTitleKey(intent.canonicalTitle) !== prevCanonicalNorm) {
+        // Restore matching originalTitle from titleSuggestions or Latin Wikipedia title (e.g. "The King’s Avatar"),
+        // clearing stale hijacked originalTitle (e.g. "Avatar" / "Avatar: The Last Airbender")
+        const matchingSug = intent.titleSuggestions.find((s) =>
+          queryTokens.every((tok) => tokenMatchesText(tok, normalizeTitleKey(s.title))),
+        );
+        const reconLatinTitle = (recon.resolvedTitles ?? []).find(
+          (t) => /[a-z]{3,}/i.test(t) && !/[а-яё]/i.test(t) && !/avatar:\s*the\s+last/i.test(t),
+        );
+        intent.originalTitle = matchingSug?.originalTitle || reconLatinTitle || '';
+
+        // Strip hijacked titleSuggestions that belong to the wrong franchise
+        const matchingSuggestions = intent.titleSuggestions.filter((s) =>
+          queryTokens.every((tok) => tokenMatchesText(tok, normalizeTitleKey(s.title))),
+        );
+        if (matchingSuggestions.length !== intent.titleSuggestions.length) {
+          intent.titleSuggestions = matchingSuggestions;
+        }
+
+        // Strip hijacked title from didYouMean & searchQueries so unrelated hits never leak into tokenGroups
+        intent.didYouMean = intent.didYouMean.filter(
+          (d) =>
+            normalizeTitleKey(d) !== prevCanonicalNorm &&
+            !isFranchiseHijackOfQuery(query, d, confirmedReconTexts),
+        );
+        if (
+          !intent.didYouMean.some(
+            (d) => normalizeTitleKey(d) === normalizeTitleKey(intent.canonicalTitle),
+          )
+        ) {
+          intent.didYouMean.unshift(intent.canonicalTitle);
+        }
+
+        const filteredQueries = intent.searchQueries.filter((q) => {
+          const qNorm = normalizeTitleKey(q);
+          return queryTokens.every((tok) => tokenMatchesText(tok, qNorm));
+        });
+        intent.searchQueries = Array.from(
+          new Set([
+            intent.canonicalTitle,
+            `${intent.canonicalTitle} все серии`,
+            ...(intent.originalTitle ? [intent.originalTitle] : []),
+            ...filteredQueries,
+          ]),
+        ).slice(0, 6);
+        intent.webQueries = Array.from(
+          new Set([
+            `${intent.canonicalTitle} rutube плейлист все серии`,
+            `${intent.canonicalTitle} смотреть онлайн все серии`,
+          ]),
+        );
+      }
+    }
+  }
+
+  // Safeguard 2: For free-form single-work descriptions (not broad multi-title lists or exact card picks),
+  // prevent descriptive filler from remaining as canonicalTitle when web recon found a real title.
+  if (
+    !isExactSelectedTitle &&
+    !intent.isBroadQuery &&
     recon.resolvedTitles &&
     recon.resolvedTitles.length > 0 &&
     isFreeFormDescriptiveQuery(query)
   ) {
+    const cleanReconTitles = recon.resolvedTitles
+      .map((t) => sanitizeCanonicalTitle(t))
+      .filter((t) => t.length >= 2 && !isGenericEncyclopediaTitle(t));
+
     if (
-      isFreeFormDescriptiveQuery(intent.canonicalTitle) ||
-      normalizeTitleKey(intent.canonicalTitle) === normalizeTitleKey(query)
+      cleanReconTitles.length > 0 &&
+      (isFreeFormDescriptiveQuery(intent.canonicalTitle) ||
+        normalizeTitleKey(intent.canonicalTitle) === normalizeTitleKey(query))
     ) {
-      const resolvedPrimary = sanitizeCanonicalTitle(recon.resolvedTitles[0]);
-      if (resolvedPrimary.length >= 2) {
-        intent.canonicalTitle = resolvedPrimary;
-        if (!intent.searchQueries.some((q) => normalizeTitleKey(q) === normalizeTitleKey(resolvedPrimary))) {
-          intent.searchQueries = [resolvedPrimary, ...intent.searchQueries].slice(0, 3);
-        }
+      const resolvedPrimary = cleanReconTitles[0];
+      intent.canonicalTitle = resolvedPrimary;
+      if (
+        !intent.searchQueries.some(
+          (q) => normalizeTitleKey(q) === normalizeTitleKey(resolvedPrimary),
+        )
+      ) {
+        intent.searchQueries = [resolvedPrimary, ...intent.searchQueries].slice(0, 6);
       }
     }
-    for (const candidateTitle of recon.resolvedTitles.slice(0, 3)) {
-      const cleanCand = sanitizeCanonicalTitle(candidateTitle);
+    for (const cleanCand of cleanReconTitles.slice(0, 3)) {
       if (
-        cleanCand.length >= 2 &&
         normalizeTitleKey(cleanCand) !== normalizeTitleKey(query) &&
         !intent.didYouMean.some((d) => normalizeTitleKey(d) === normalizeTitleKey(cleanCand))
       ) {
         intent.didYouMean.push(cleanCand);
       }
     }
-    intent.didYouMean = intent.didYouMean.slice(0, 4);
+    intent.didYouMean = intent.didYouMean.slice(0, 5);
   }
 
-  // Grounding safeguard: if live encyclopedia recon unambiguously found a TV series or anime
-  // and the user did not explicitly ask for a movie, never let a weak model misclassify it as "movie"!
-  if (
+  // Safeguard 3: Content-type grounding — respect an explicit format pivot in the latest clarification
+  // (e.g. "нет, хочу аниме" overrides an initial "дорама" query), and never misclassify doramas as "movie"!
+  const explicitClarificationType = latestClarificationAnswer
+    ? detectExplicitContentTypeOverride(latestClarificationAnswer)
+    : undefined;
+
+  if (explicitClarificationType) {
+    intent.contentType = explicitClarificationType;
+  } else if (/(?:дорам[аыуе]?|лакорн|kdrama|cdrama|dorama)/i.test(clarifiedQueryContext)) {
+    intent.contentType = 'series';
+  } else if (
     recon.inferredTypeHint &&
     scope !== 'movies' &&
     scope !== 'anime' &&
@@ -1693,9 +2993,72 @@ export async function searchVideosWithGigaChat(
     }
   }
 
+  // Safeguard 4: Guarantee rich, clean, year-free & colon-split query coverage (up to 6 queries)
+  // so VK Video and Rutube return playlists & episodes even when the user typed a wrong year or compound colon title.
+  if (
+    !intent.isBroadQuery &&
+    (intent.contentType === 'series' ||
+      intent.contentType === 'anime' ||
+      intent.contentType === 'cartoon')
+  ) {
+    const cleanCanonical = stripYearClutter(intent.canonicalTitle) || intent.canonicalTitle;
+    const subtitleParts = splitColonSubtitleVariants(cleanCanonical);
+    const primarySubtitle =
+      subtitleParts.find((p) => extractTitleTokens(p).length >= 2) || subtitleParts[0];
+    const cleanOriginal = intent.originalTitle
+      ? stripYearClutter(intent.originalTitle) || intent.originalTitle
+      : undefined;
+    const secondarySubtitle = subtitleParts.find((p) => p !== primarySubtitle);
+
+    // Guarantee originalTitle stays inside the top 6 queries even for compound colon titles
+    // (e.g. «Киберкраш: Влюбиться в твою улыбку» -> «Falling Into Your Smile» finds full Rutube/Dailymotion episodes!)
+    const prioritizedTargeted = [
+      cleanCanonical,
+      `${primarySubtitle || cleanCanonical} все серии`,
+      ...(cleanOriginal ? [cleanOriginal] : []),
+      `${primarySubtitle || cleanCanonical} 1 серия`,
+      `${cleanCanonical} все серии`,
+      ...(secondarySubtitle ? [`${secondarySubtitle} 1 серия`, `${secondarySubtitle} все серии`] : []),
+      `${cleanCanonical} 1 серия`,
+      ...(selectedTitle?.title &&
+      normalizeTitleKey(selectedTitle.title) !== normalizeTitleKey(cleanCanonical)
+        ? [`${selectedTitle.title} 1 серия`]
+        : []),
+    ];
+
+    const existingClean = intent.searchQueries.map((sq) => stripYearClutter(sq) || sq);
+    const mergedQueries: string[] = [];
+    const seenQueryKeys = new Set<string>();
+    for (const q of [...prioritizedTargeted, ...existingClean, ...intent.searchQueries]) {
+      const trimmed = q.trim();
+      const key = normalizeTitleKey(trimmed);
+      if (!trimmed || !key || seenQueryKeys.has(key)) continue;
+      seenQueryKeys.add(key);
+      mergedQueries.push(trimmed);
+      if (mergedQueries.length >= 6) break;
+    }
+    intent.searchQueries = mergedQueries;
+
+    const cleanWebTargeted = [
+      `${primarySubtitle || cleanCanonical} rutube плейлист все серии`,
+      `${cleanCanonical} rutube плейлист все серии`,
+    ];
+    const mergedWeb: string[] = [];
+    const seenWebKeys = new Set<string>();
+    for (const wq of [...cleanWebTargeted, ...intent.webQueries]) {
+      const trimmed = wq.trim();
+      const key = normalizeTitleKey(trimmed);
+      if (!trimmed || !key || seenWebKeys.has(key)) continue;
+      seenWebKeys.add(key);
+      mergedWeb.push(trimmed);
+      if (mergedWeb.length >= 4) break;
+    }
+    intent.webQueries = mergedWeb;
+  }
+
   if (!isMockedRun) {
     console.info(
-      `[GigaChat Deep Search] Stage 1 Intent: type=${intent.contentType}, canonical="${intent.canonicalTitle}", orig="${intent.originalTitle ?? ''}", didYouMean=${JSON.stringify(intent.didYouMean)}, queries=${JSON.stringify(intent.searchQueries)}`,
+      `[GigaChat Deep Search] Stage 1 Intent: type=${intent.contentType}, broad=${intent.isBroadQuery}, canonical="${intent.canonicalTitle}", orig="${intent.originalTitle ?? ''}", suggestions=${intent.titleSuggestions.length}, hasClarification=${Boolean(intent.clarification)}, queries=${JSON.stringify(intent.searchQueries)}`,
     );
   }
 
@@ -1712,9 +3075,12 @@ export async function searchVideosWithGigaChat(
     title:
       depth > 1
         ? `Раунд ${depth} · Глубокий поиск новых плейлистов и видео`
-        : `Определён тип: ${typeLabel}${metaSuffix ? ` (${metaSuffix})` : ''}`,
-    detail:
-      intent.contentType === 'series'
+        : intent.titleSuggestions.length > 1
+          ? `Подобрано ${intent.titleSuggestions.length} вариантов (${typeLabel}) · ищем кадры и видео`
+          : `Определён тип: ${typeLabel}${metaSuffix ? ` (${metaSuffix})` : ''}`,
+    detail: intent.isBroadQuery
+      ? `Ищем видео, плейлисты и реальные кадры по ${intent.searchQueries.length} запросам: ${intent.searchQueries.slice(0, 3).join(', ')}…`
+      : intent.contentType === 'series'
         ? `Ищем плейлисты Rutube с сериями и полные сезоны «${intent.canonicalTitle}» на VK Видео и Rutube (без рекламы)…`
         : intent.contentType === 'anime'
           ? `Ищем «${intent.canonicalTitle}» на AniLibria, AnimeVost, YummyAnime, Anime365, плейлистах Rutube и VK Видео…`
@@ -1725,6 +3091,7 @@ export async function searchVideosWithGigaChat(
     mediaTypeLabel: typeLabel,
     queries: intent.searchQueries,
     suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
+    titleSuggestionsCount: intent.titleSuggestions.length || undefined,
   });
 
   // --- STEP 3 (STAGE 2): Parallel Deep Multi-Wave Open Web + Video Platforms ---
@@ -1739,7 +3106,7 @@ export async function searchVideosWithGigaChat(
   const notifySource = (sourceName: string) => {
     sourcesSet.add(sourceName);
     completedSources += 1;
-    if (completedSources === 2 || completedSources === 5 || completedSources === 8) {
+    if (completedSources === 2 || completedSources === 5 || completedSources === 9) {
       emit({
         stage: 'searching',
         step: 3,
@@ -1753,6 +3120,7 @@ export async function searchVideosWithGigaChat(
         mediaTypeLabel: typeLabel,
         queries: intent.searchQueries,
         sourcesCount: sourcesSet.size,
+        titleSuggestionsCount: intent.titleSuggestions.length || undefined,
       });
     }
   };
@@ -1761,7 +3129,7 @@ export async function searchVideosWithGigaChat(
 
   const [platformBatches, openWebResult] = await Promise.all([
     Promise.all(
-      intent.searchQueries.map((q) =>
+      intent.searchQueries.slice(0, 6).map((q) =>
         collectCandidates({
           query: q,
           scope,
@@ -1838,13 +3206,46 @@ export async function searchVideosWithGigaChat(
     for (const s of b.sourcesUsed) sourcesSet.add(s);
   }
 
-  // Pre-clean and bucket strictly IN-APP PLAYABLE candidates BEFORE sending to GigaChat Stage 3!
+  // Collect all raw candidates for free zero-latency frame harvesting on TitleSuggestionCards
+  const rawCollectedForMedia: VideoSearchResult[] = [
+    ...openWebResult.candidates,
+    ...platformBatches.flatMap((b) => b.candidates),
+  ];
+
+  // Build tokenGroups:
+  // - For broad/thematic searches, allow matching any suggested title / didYouMean variant.
+  // - For concrete or exact-selected titles, STRICTLY scope tokenGroups to the chosen work's
+  //   canonicalTitle + originalTitle (+ selectedTitle variants), NEVER dumping didYouMean or
+  //   other titleSuggestions (which otherwise let actor names or unrelated shows leak into results!).
+  const extraSuggestionTitles: string[] = [];
+  if (intent.isBroadQuery) {
+    for (const sug of intent.titleSuggestions) {
+      extraSuggestionTitles.push(sug.title);
+      if (sug.originalTitle) extraSuggestionTitles.push(sug.originalTitle);
+    }
+  } else {
+    if (selectedTitle?.title) extraSuggestionTitles.push(selectedTitle.title);
+    if (selectedTitle?.originalTitle) extraSuggestionTitles.push(selectedTitle.originalTitle);
+    if (
+      !isExactSelectedTitle &&
+      !isFreeFormDescriptiveQuery(query) &&
+      clarifications.length === 0
+    ) {
+      extraSuggestionTitles.push(query);
+    }
+  }
+
+  const effectiveDidYouMeanForTokens = intent.isBroadQuery ? intent.didYouMean : [];
+
   const tokenGroups: string[][] = [
-    extractTitleTokens(intent.canonicalTitle),
-    ...(intent.originalTitle ? [extractTitleTokens(intent.originalTitle)] : []),
-    ...intent.didYouMean.map((t) => extractTitleTokens(t)),
+    ...expandTitleVariantsForTokens(intent.canonicalTitle),
+    ...(intent.originalTitle ? expandTitleVariantsForTokens(intent.originalTitle) : []),
+    ...effectiveDidYouMeanForTokens.flatMap((t) => expandTitleVariantsForTokens(t)),
+    ...extraSuggestionTitles.flatMap((t) => expandTitleVariantsForTokens(t)),
   ].filter((g) => g.length > 0);
-  const requestedSeason = extractRequestedSeason(query);
+
+  const effectiveSeasonQuery = clarifications.length > 0 ? clarifiedQueryContext : query;
+  const requestedSeason = extractRequestedSeason(effectiveSeasonQuery);
   const maxPerChannel =
     intent.contentType === 'series' || intent.contentType === 'cartoon' ? 3 : 1;
 
@@ -1877,7 +3278,7 @@ export async function searchVideosWithGigaChat(
         tokenGroups,
         requestedSeason,
         contentType: intent.contentType,
-        query,
+        query: effectiveSeasonQuery,
       })
     ) {
       return;
@@ -1927,24 +3328,31 @@ export async function searchVideosWithGigaChat(
     }
   }
 
-  // Sort buckets by quality so the compact 36-item table gives GigaChat the strongest candidates
   animeCatalogs.sort((a, b) => scoreAnimePlatformRelevance(b) - scoreAnimePlatformRelevance(a));
-  rutubePlaylists.sort((a, b) => (b.episodesCount ?? 0) - (a.episodesCount ?? 0));
+  rutubePlaylists.sort((a, b) => {
+    const alignDiff =
+      scoreFormatAndYearAlignment(b, intent.contentType, effectiveSeasonQuery, intent.releaseYear) -
+      scoreFormatAndYearAlignment(a, intent.contentType, effectiveSeasonQuery, intent.releaseYear);
+    if (alignDiff !== 0) return alignDiff;
+    return (b.episodesCount ?? 0) - (a.episodesCount ?? 0);
+  });
   vkVideos.sort(
     (a, b) =>
-      scoreDirectVideoRelevance(b, tokenGroups, requestedSeason, intent.contentType, query) -
-      scoreDirectVideoRelevance(a, tokenGroups, requestedSeason, intent.contentType, query),
+      scoreDirectVideoRelevance(b, tokenGroups, requestedSeason, intent.contentType, effectiveSeasonQuery, intent.releaseYear) -
+      scoreDirectVideoRelevance(a, tokenGroups, requestedSeason, intent.contentType, effectiveSeasonQuery, intent.releaseYear),
   );
   rutubeVideos.sort(
     (a, b) =>
-      scoreDirectVideoRelevance(b, tokenGroups, requestedSeason, intent.contentType, query) -
-      scoreDirectVideoRelevance(a, tokenGroups, requestedSeason, intent.contentType, query),
+      scoreDirectVideoRelevance(b, tokenGroups, requestedSeason, intent.contentType, effectiveSeasonQuery, intent.releaseYear) -
+      scoreDirectVideoRelevance(a, tokenGroups, requestedSeason, intent.contentType, effectiveSeasonQuery, intent.releaseYear),
   );
 
-  // For episodic types (series, cartoon, anime), ensure BOTH "все серии" compilations AND individual
-  // episodes make it into the 36-item review table (so giant compilations never crowd out all episodes).
   const pickBalancedDirectBucket = (items: VideoSearchResult[], limit: number): VideoSearchResult[] => {
-    if (intent.contentType !== 'series' && intent.contentType !== 'cartoon' && intent.contentType !== 'anime') {
+    if (
+      intent.contentType !== 'series' &&
+      intent.contentType !== 'cartoon' &&
+      intent.contentType !== 'anime'
+    ) {
       return items.slice(0, limit);
     }
     const allEps = items.filter((it) => isAllEpisodesCollection(it));
@@ -1969,12 +3377,12 @@ export async function searchVideosWithGigaChat(
     return picked.slice(0, limit);
   };
 
-  // Assemble a clean, compact, content-type-prioritized 36-candidate review table
+  const reviewCap = intent.isBroadQuery ? 48 : 36;
   const topAnime = animeCatalogs.slice(0, 16);
-  const topPlaylists = rutubePlaylists.slice(0, 6);
+  const topPlaylists = rutubePlaylists.slice(0, intent.isBroadQuery ? 12 : 8);
   const topDirectWeb = directWebStreams.slice(0, 4);
-  const topVk = pickBalancedDirectBucket(vkVideos, 16);
-  const topRutube = pickBalancedDirectBucket(rutubeVideos, 12);
+  const topVk = pickBalancedDirectBucket(vkVideos, intent.isBroadQuery ? 20 : 16);
+  const topRutube = pickBalancedDirectBucket(rutubeVideos, intent.isBroadQuery ? 16 : 12);
   const topOther = otherVideos.slice(0, 6);
 
   if (intent.contentType === 'anime') {
@@ -1989,10 +3397,11 @@ export async function searchVideosWithGigaChat(
     for (const w of topDirectWeb) pushCandidate(w);
     for (const v of topVk) pushCandidate(v);
     for (const r of topRutube) pushCandidate(r);
-    for (const a of topAnime) pushCandidate(a);
+    if (intent.contentType === 'cartoon') {
+      for (const a of topAnime) pushCandidate(a);
+    }
     for (const o of topOther) pushCandidate(o);
   } else {
-    // Movies, music, regular video: direct full-length VK/Rutube first!
     for (const v of topVk) pushCandidate(v);
     for (const r of topRutube) pushCandidate(r);
     for (const p of topPlaylists) pushCandidate(p);
@@ -2003,8 +3412,20 @@ export async function searchVideosWithGigaChat(
 
   // Fallback refinement if very few clean candidates found (< 4)
   if (allCandidates.length < 4) {
-    const extraQueries = [...intent.didYouMean, query].filter(
-      (q) => !intent.searchQueries.some((sq) => normalizeTitleKey(sq) === normalizeTitleKey(q)),
+    const cleanCanon = stripYearClutter(intent.canonicalTitle);
+    const extraQueries = Array.from(
+      new Set([
+        ...splitColonSubtitleVariants(cleanCanon),
+        cleanCanon,
+        ...intent.titleSuggestions.map((s) => stripYearClutter(s.title) || s.title),
+        ...intent.didYouMean,
+        ...(clarifications.length === 0 ? [stripYearClutter(query) || query] : []),
+      ]),
+    ).filter(
+      (q) =>
+        q.length >= 2 &&
+        !isGenericEncyclopediaTitle(q) &&
+        !intent.searchQueries.some((sq) => normalizeTitleKey(sq) === normalizeTitleKey(q)),
     );
     if (extraQueries.length > 0) {
       emit({
@@ -2012,13 +3433,13 @@ export async function searchVideosWithGigaChat(
         step: 3,
         totalSteps,
         title: 'Расширяем поиск по альтернативным названиям',
-        detail: `Пробуем дополнительно: ${extraQueries.slice(0, 2).join(', ')}…`,
+        detail: `Пробуем дополнительно: ${extraQueries.slice(0, 3).join(', ')}…`,
         mediaType: intent.contentType,
         mediaTypeLabel: typeLabel,
         suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
       });
       const extraBatches: RawDeepSearchBatch[] = await Promise.all(
-        extraQueries.slice(0, 2).map((q) =>
+        extraQueries.slice(0, 3).map((q) =>
           collectCandidates({
             query: q,
             scope,
@@ -2030,6 +3451,7 @@ export async function searchVideosWithGigaChat(
       for (const b of extraBatches) {
         for (const s of b.sourcesUsed) sourcesSet.add(s);
         for (const item of b.candidates) {
+          rawCollectedForMedia.push(item);
           if (
             isCleanCandidateForMedia({
               item,
@@ -2046,7 +3468,7 @@ export async function searchVideosWithGigaChat(
     }
   }
 
-  const candidatesForReview = allCandidates.slice(0, 36);
+  const candidatesForReview = allCandidates.slice(0, reviewCap);
   const totalCheckedCount = Math.max(rawIncomingCount, candidatesForReview.length);
 
   if (!isMockedRun) {
@@ -2055,32 +3477,59 @@ export async function searchVideosWithGigaChat(
     );
   }
 
+  // Kick off visual frame/poster enrichment for TitleSuggestionCards right away (runs in parallel with Stage 3!)
+  const enrichedSuggestionsPromise: Promise<TitleSuggestionCard[]> =
+    intent.titleSuggestions.length > 0
+      ? enrichSuggestions(intent.titleSuggestions, rawCollectedForMedia).catch(
+          () => intent.titleSuggestions,
+        )
+      : Promise.resolve([]);
+
   if (candidatesForReview.length === 0) {
+    const enrichedSuggestions = await enrichedSuggestionsPromise;
     emit({
       stage: 'done',
       step: 5,
       totalSteps,
       title: depth > 1 ? `Раунд ${depth} завершён` : 'Поиск завершён',
       detail:
-        depth > 1
-          ? 'Новых уникальных площадок или видео сверх уже показанных не нашлось.'
-          : 'На площадках не найдено подходящих кандидатов.',
+        enrichedSuggestions.length > 0
+          ? `Подобрали ${enrichedSuggestions.length} вариантов с описанием и кадрами — выберите нужный тайтл.`
+          : depth > 1
+            ? 'Новых уникальных площадок или видео сверх уже показанных не нашлось.'
+            : 'На площадках не найдено подходящих кандидатов.',
       mediaType: intent.contentType,
       mediaTypeLabel: typeLabel,
       candidatesCount: totalCheckedCount,
       sourcesCount: sourcesSet.size,
       suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
+      titleSuggestionsCount: enrichedSuggestions.length || undefined,
     });
 
     const correctedQuery =
+      !intent.isBroadQuery &&
       normalizeTitleKey(intent.canonicalTitle) !== normalizeTitleKey(query)
         ? intent.canonicalTitle
         : undefined;
+
+    const resolvedRefLinks: SearchReferenceLink[] | undefined =
+      recon.referenceLinks && recon.referenceLinks.length > 0
+        ? recon.referenceLinks
+        : undefined;
+    const resolvedReleaseStatus: ReleaseStatus | undefined = !intent.isBroadQuery
+      ? recon.releaseHint?.status || intent.releaseStatus
+      : undefined;
+    const resolvedReleaseNote: string | undefined = !intent.isBroadQuery
+      ? recon.releaseHint?.note || intent.releaseStatusNote
+      : undefined;
 
     return {
       query,
       correctedQuery,
       suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
+      clarification: intent.clarification,
+      titleSuggestions: enrichedSuggestions.length > 0 ? enrichedSuggestions : undefined,
+      appliedClarifications: clarifications.length > 0 ? clarifications : undefined,
       scope,
       economyMode: 'gigachat',
       results: [],
@@ -2093,10 +3542,18 @@ export async function searchVideosWithGigaChat(
         candidatesChecked: totalCheckedCount,
         keptCount: 0,
         filteredOutCount: totalCheckedCount,
+        isBroadQuery: intent.isBroadQuery,
+        releaseStatus: resolvedReleaseStatus,
+        releaseStatusNote: resolvedReleaseNote,
+        referenceLinks: resolvedRefLinks,
         summary:
-          depth > 1
-            ? 'Все доступные по этому запросу источники уже показаны выше.'
-            : 'На площадках не удалось найти подходящие видео по этому запросу.',
+          resolvedReleaseNote && (resolvedReleaseStatus === 'not_released' || resolvedReleaseStatus === 'unknown')
+            ? resolvedReleaseNote
+            : enrichedSuggestions.length > 0
+              ? 'Выберите один из вариантов с кадрами выше или ответьте на уточняющий вопрос, чтобы открыть серии.'
+              : depth > 1
+                ? 'Все доступные по этому запросу источники уже показаны выше.'
+                : 'На площадках не удалось найти подходящие видео по этому запросу.',
       },
       usage: {
         promptTokens: totalPromptTokens,
@@ -2117,125 +3574,159 @@ export async function searchVideosWithGigaChat(
     totalSteps,
     title: `GigaChat тщательно отбирает лучшие из ${candidatesForReview.length} источников`,
     detail:
-      intent.contentType === 'series'
-        ? 'Поднимаем плейлисты Rutube с сериями и полные сезоны VK Видео, вычищаем весь мусор…'
-        : intent.contentType === 'anime'
-          ? 'Поднимаем профильные аниме-площадки нужного сезона, отсекаем стримеров и чужие сезоны…'
-          : `Проверяем каждого кандидата категории «${typeLabel}» на полноту, качество и отсутствие мусора…`,
+      intent.titleSuggestions.length > 0
+        ? 'Подбираем кадры для карточек вариантов, поднимаем плейлисты с сериями и убираем лишнее…'
+        : intent.contentType === 'series'
+          ? 'Поднимаем плейлисты Rutube с сериями и полные сезоны VK Видео, вычищаем весь мусор…'
+          : intent.contentType === 'anime'
+            ? 'Поднимаем профильные аниме-площадки нужного сезона, отсекаем стримеров и чужие сезоны…'
+            : `Проверяем каждого кандидата категории «${typeLabel}» на полноту, качество и отсутствие мусора…`,
     mediaType: intent.contentType,
     mediaTypeLabel: typeLabel,
     queries: intent.searchQueries,
     suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
     candidatesCount: candidatesForReview.length,
     sourcesCount: sourcesSet.size,
+    titleSuggestionsCount: intent.titleSuggestions.length || undefined,
   });
 
   const candidateTable = buildCandidateListForGigaChat(candidatesForReview);
   const filterRules = buildFilterRulesForType(intent.contentType);
+  const suggestedTitlesSummary =
+    intent.titleSuggestions.length > 0
+      ? intent.titleSuggestions
+          .map((s) => `${s.title}${s.year ? ` (${s.year})` : ''}`)
+          .join(', ')
+      : '';
 
   let finalResults: VideoSearchResult[] = [];
   let filterSummary: string | undefined;
 
-  try {
-    const filterRes = await callChat({
-      temperature: 0.05,
-      maxTokens: 1600,
-      timeoutMs: 42_000,
-      messages: [
-        {
-          role: 'system',
-          content: [
-            'Ты главный редактор-куратор системы глубокого видеопоиска «Кадр». КАЧЕСТВО И ЧИСТОТА ВЫДАЧИ ВАЖНЕЕ СКОРОСТИ.',
-            'Все кандидаты в таблице предназначены для просмотра и скачивания БЕЗ РЕКЛАМЫ прямо внутри приложения.',
-            'Перед отбором внимательно прочитай «Проверенное досье». В поле "summary" опирайся СТРОГО на факты из этого досье — НИКОГДА не выдумывай страну или год выхода из головы!',
-            '',
-            filterRules,
-            '',
-            'Верни СТРОГО валидный JSON без пояснений и markdown:',
-            '{',
-            '  "summary": "1-2 точных предложения по-русски строго по досье: что это за тайтл, какие лучшие источники подняты в топ и что отсеяно",',
-            '  "keep": [{"id": 1, "tag": "Плейлист · 148 серий"}, {"id": 3, "tag": "VK Видео · 2 сезон"}]',
-            '}',
-            '',
-            'ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ОТБОРА:',
-            '1. В "id" указывай ТОЛЬКО целые номера из переданной таблицы (1..N) в строгом порядке от лучшего к менее приоритетному, и для КАЖДОГО объекта заполни короткий "tag" (2-4 слова, без повторения названия фильма/сериала).',
-            '2. Оставляй ТОЛЬКО действительно подходящие источники (цель: 8–18 сильных вариантов, если они есть). НИКОГДА не добирай список мусором ради количества!',
-            '3. Строго отсеивай созвучные ЧУЖИЕ произведения («Менталистка» ≠ «Менталист»), стримеров/реакции («Элеонора FM», «Смотрим аниме»), саундтреки/оркестры, трейлеры, обзоры, пересказы, нарезки и чужие сезоны.',
-            '4. Не бери больше 1–2 видео от одного и того же канала.',
-          ].join('\n'),
-        },
-        {
-          role: 'user',
-          content: [
-            `Исходный запрос: ${query}`,
-            `Подтверждённый тип: ${typeLabel} (${intent.contentType})`,
-            `Точное название: ${intent.canonicalTitle}${intent.originalTitle ? ` / ${intent.originalTitle}` : ''}${metaSuffix ? ` (${metaSuffix})` : ''}`,
-            reconDossier ? `Проверенное досье (что именно мы ищем): ${reconDossier}` : '',
-            intent.mustHave ? `Критерий «подходит»: ${intent.mustHave}` : '',
-            intent.exclude ? `Критерий «НЕ подходит (отсеять)»: ${intent.exclude}` : '',
-            '',
-            `Кандидаты (${candidatesForReview.length}):`,
-            candidateTable,
-          ]
-            .filter(Boolean)
-            .join('\n'),
-        },
-      ],
-    });
-    accumulateUsage(filterRes);
-
-    const verdict = parseGigaChatFilterVerdict(filterRes.content, candidatesForReview);
-    if (!isMockedRun) {
-      console.info(
-        `[GigaChat Deep Search] Stage 3 Verdict: parsed=${verdict.parsedSuccessfully}, keptByModel=${verdict.kept.length}, summary="${verdict.summary ?? ''}"`,
-      );
-    }
-
-    if (verdict.parsedSuccessfully) {
-      finalResults = ensureBalancedMultiSourceResults({
-        kept: verdict.kept,
-        candidates: candidatesForReview,
-        query,
-        canonicalTitle: intent.canonicalTitle,
-        originalTitle: intent.originalTitle,
-        didYouMean: intent.didYouMean,
-        contentType: intent.contentType,
-        scope,
+  const filterCallPromise = (async () => {
+    try {
+      const filterRes = await callChat({
+        temperature: 0.05,
+        maxTokens: 1600,
+        timeoutMs: 42_000,
+        messages: [
+          {
+            role: 'system',
+            content: [
+              'Ты главный редактор-куратор системы глубокого видеопоиска «Кадр». КАЧЕСТВО И ЧИСТОТА ВЫДАЧИ ВАЖНЕЕ СКОРОСТИ.',
+              'Все кандидаты в таблице предназначены для просмотра и скачивания БЕЗ РЕКЛАМЫ прямо внутри приложения.',
+              'Перед отбором внимательно прочитай «Проверенное досье». В поле "summary" опирайся СТРОГО на факты — НИКОГДА не выдумывай страну или год выхода из головы!',
+              '',
+              filterRules,
+              intent.isBroadQuery
+                ? '\nЭТО ШИРОКИЙ / ТЕМАТИЧЕСКИЙ ЗАПРОС: оставляй лучшие плейлисты и полные сезоны по РАЗНЫМ подходящим тайтлам из списка рекомендованных вариантов (по 2–4 лучших источника на каждый найденный тайтл), чтобы пользователь мог сразу включить любой из них!'
+                : '',
+              '',
+              'Верни СТРОГО валидный JSON без пояснений и markdown:',
+              '{',
+              '  "summary": "1-2 точных предложения по-русски: что подобрано, какие лучшие источники подняты в топ и что отсеяно",',
+              '  "keep": [{"id": 1, "tag": "Плейлист · 40 серий"}, {"id": 3, "tag": "VK Видео · Все серии"}]',
+              '}',
+              '',
+              'ОБЯЗАТЕЛЬНЫЕ ПРАВИЛА ОТБОРА:',
+              '1. В "id" указывай ТОЛЬКО целые номера из переданной таблицы (1..N) в строгом порядке от лучшего к менее приоритетному, и для КАЖДОГО объекта заполни короткий "tag" (2-4 слова).',
+              '2. Оставляй ТОЛЬКО действительно подходящие источники (цель: 8–20 сильных вариантов, если они есть). НИКОГДА не добирай список мусором ради количества!',
+              '3. Строго отсеивай созвучные ЧУЖИЕ произведения («Менталистка» ≠ «Менталист», «Аватар» 2009 ≠ «Аватар короля»), стримеров/реакции, саундтреки/оркестры, трейлеры, обзоры, пересказы, нарезки и чужие сезоны.',
+              '4. Не бери больше 1–2 видео от одного и того же канала.',
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          },
+          {
+            role: 'user',
+            content: [
+              `Исходный запрос: ${query}`,
+              clarificationsBlock,
+              latestClarificationAnswer
+                ? `ГЛАВНОЕ ТРЕБОВАНИЕ ПОСЛЕДНЕГО УТОЧНЕНИЯ ПОЛЬЗОВАТЕЛЯ: ${latestClarificationAnswer}`
+                : '',
+              `Подтверждённый тип: ${typeLabel} (${intent.contentType})`,
+              intent.isBroadQuery && suggestedTitlesSummary
+                ? `Подобранные подходящие тайтлы: ${suggestedTitlesSummary}`
+                : `Точное название: ${intent.canonicalTitle}${intent.originalTitle ? ` / ${intent.originalTitle}` : ''}${metaSuffix ? ` (${metaSuffix})` : ''}`,
+              reconDossier ? `Проверенное досье (что именно мы ищем): ${reconDossier}` : '',
+              intent.mustHave ? `Критерий «подходит»: ${intent.mustHave}` : '',
+              intent.exclude ? `Критерий «НЕ подходит (отсеять)»: ${intent.exclude}` : '',
+              '',
+              `Кандидаты (${candidatesForReview.length}):`,
+              candidateTable,
+            ]
+              .filter(Boolean)
+              .join('\n'),
+          },
+        ],
       });
-      filterSummary = verdict.summary;
-    } else {
+      accumulateUsage(filterRes);
+
+      const verdict = parseGigaChatFilterVerdict(filterRes.content, candidatesForReview);
+      if (!isMockedRun) {
+        console.info(
+          `[GigaChat Deep Search] Stage 3 Verdict: parsed=${verdict.parsedSuccessfully}, keptByModel=${verdict.kept.length}, summary="${verdict.summary ?? ''}"`,
+        );
+      }
+
+      if (verdict.parsedSuccessfully) {
+        finalResults = ensureBalancedMultiSourceResults({
+          kept: verdict.kept,
+          candidates: candidatesForReview,
+          query: effectiveSeasonQuery,
+          canonicalTitle: intent.canonicalTitle,
+          originalTitle: intent.originalTitle,
+          didYouMean: effectiveDidYouMeanForTokens,
+          extraTokenTitles: extraSuggestionTitles,
+          contentType: intent.contentType,
+          scope,
+          releaseYear: intent.releaseYear,
+        });
+        filterSummary = verdict.summary;
+      } else {
+        finalResults = ensureBalancedMultiSourceResults({
+          kept: candidatesForReview.slice(0, 18),
+          candidates: candidatesForReview,
+          query: effectiveSeasonQuery,
+          canonicalTitle: intent.canonicalTitle,
+          originalTitle: intent.originalTitle,
+          didYouMean: effectiveDidYouMeanForTokens,
+          extraTokenTitles: extraSuggestionTitles,
+          contentType: intent.contentType,
+          scope,
+          releaseYear: intent.releaseYear,
+        });
+        filterSummary = 'Показаны наиболее подходящие плейлисты и видео для просмотра без рекламы.';
+      }
+    } catch (err) {
+      if (!isMockedRun) {
+        console.warn('[GigaChat Deep Search] Stage 3 failed:', err);
+      }
       finalResults = ensureBalancedMultiSourceResults({
         kept: candidatesForReview.slice(0, 18),
         candidates: candidatesForReview,
-        query,
+        query: effectiveSeasonQuery,
         canonicalTitle: intent.canonicalTitle,
         originalTitle: intent.originalTitle,
-        didYouMean: intent.didYouMean,
+        didYouMean: effectiveDidYouMeanForTokens,
+        extraTokenTitles: extraSuggestionTitles,
         contentType: intent.contentType,
         scope,
+        releaseYear: intent.releaseYear,
       });
-      filterSummary = 'Показаны наиболее подходящие плейлисты и видео для просмотра без рекламы.';
+      filterSummary = 'Не удалось завершить глубокую проверку — показаны очищенные источники.';
     }
-  } catch (err) {
-    if (!isMockedRun) {
-      console.warn('[GigaChat Deep Search] Stage 3 failed:', err);
-    }
-    finalResults = ensureBalancedMultiSourceResults({
-      kept: candidatesForReview.slice(0, 18),
-      candidates: candidatesForReview,
-      query,
-      canonicalTitle: intent.canonicalTitle,
-      originalTitle: intent.originalTitle,
-      didYouMean: intent.didYouMean,
-      contentType: intent.contentType,
-      scope,
-    });
-    filterSummary = 'Не удалось завершить глубокую проверку — показаны очищенные источники.';
-  }
+  })();
+
+  const [enrichedSuggestions] = await Promise.all([
+    enrichedSuggestionsPromise,
+    filterCallPromise,
+  ]);
 
   if (!isMockedRun) {
+    finalResults = await filterPlayableRutubeResults(finalResults);
     console.info(
-      `[GigaChat Deep Search] Final (${finalResults.length}): ${finalResults
+      `[GigaChat Deep Search] Final (${finalResults.length}, suggestions=${enrichedSuggestions.length}): ${finalResults
         .slice(0, 8)
         .map((r, i) => `${i + 1}.[${r.platform}:${r.channel}] ${r.title.slice(0, 50)}`)
         .join(' | ')}`,
@@ -2255,11 +3746,40 @@ export async function searchVideosWithGigaChat(
     candidatesCount: totalCheckedCount,
     sourcesCount: sourcesSet.size,
     suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
+    titleSuggestionsCount: enrichedSuggestions.length || undefined,
   });
 
   const correctedQuery =
-    normalizeTitleKey(intent.canonicalTitle) !== normalizeTitleKey(query)
+    !intent.isBroadQuery &&
+    normalizeTitleKey(intent.canonicalTitle) !== normalizeTitleKey(query) &&
+    stripSeasonAndFormatQualifiers(intent.canonicalTitle) !== stripSeasonAndFormatQualifiers(query)
       ? intent.canonicalTitle
+      : undefined;
+
+  // Reconcile factual release status from live airing sources (Anime365 / Shikimori) + GigaChat
+  const ongoingResult = finalResults.find(
+    (r) =>
+      r.releaseStatus === 'ongoing' &&
+      typeof r.episodesAired === 'number' &&
+      r.episodesAired > 0 &&
+      typeof r.episodesTotal === 'number' &&
+      r.episodesTotal > r.episodesAired,
+  );
+  let finalReleaseStatus: ReleaseStatus | undefined = !intent.isBroadQuery
+    ? recon.releaseHint?.status || intent.releaseStatus
+    : undefined;
+  let finalReleaseNote: string | undefined = !intent.isBroadQuery
+    ? recon.releaseHint?.note || intent.releaseStatusNote
+    : undefined;
+
+  if (!intent.isBroadQuery && ongoingResult) {
+    finalReleaseStatus = 'ongoing';
+    finalReleaseNote = `«${ongoingResult.title}» выходит не полностью (онгоинг): сейчас доступно ${ongoingResult.episodesAired} из ${ongoingResult.episodesTotal} серий.`;
+  }
+
+  const finalReferenceLinks: SearchReferenceLink[] | undefined =
+    recon.referenceLinks && recon.referenceLinks.length > 0
+      ? recon.referenceLinks
       : undefined;
 
   const deepAnalysis: DeepSearchAnalysis = {
@@ -2270,12 +3790,19 @@ export async function searchVideosWithGigaChat(
     keptCount: finalResults.length,
     filteredOutCount,
     summary: filterSummary,
+    isBroadQuery: intent.isBroadQuery,
+    releaseStatus: finalReleaseStatus,
+    releaseStatusNote: finalReleaseNote,
+    referenceLinks: finalReferenceLinks,
   };
 
   return {
     query,
     correctedQuery,
     suggestedTitles: intent.didYouMean.length > 0 ? intent.didYouMean : undefined,
+    clarification: intent.clarification,
+    titleSuggestions: enrichedSuggestions.length > 0 ? enrichedSuggestions : undefined,
+    appliedClarifications: clarifications.length > 0 ? clarifications : undefined,
     scope,
     economyMode: 'gigachat',
     results: finalResults.slice(0, 40),
@@ -2289,6 +3816,194 @@ export async function searchVideosWithGigaChat(
       model: usedModel,
       cached: false,
       estimatedTokensSaved: Math.max(0, AVG_TOKENS_WITHOUT_OPTIMIZATION - totalTokensSum),
+    },
+    searchedAt: new Date().toISOString(),
+  };
+}
+
+/**
+ * Fast, lightweight search mode powered by GigaChat-2 (Lite):
+ * - Single quick LLM call (~280 maxTokens) to fix typos, detect contentType, and produce up to 3 clean search queries.
+ * - Direct parallel search across video platforms with deterministic streamer/junk/season/format filtering.
+ * - Zero overhead: NO Stage 0 encyclopedia recon, NO TitleSuggestionCards/frames, NO clarification dialogue,
+ *   NO release status/reference links, NO OpenWeb scraping, and NO Stage 3 curator LLM call.
+ */
+export async function searchVideosWithGigaChatFast(
+  query: string,
+  scope: SearchScope,
+  options: Pick<GigaChatDeepSearchOptions, 'depth' | 'excludeUrls' | 'onProgress' | 'deps'> = {},
+): Promise<SearchResponse> {
+  const callChat = options.deps?.callChat ?? callGigaChatCompletion;
+  const collectCandidates =
+    options.deps?.collectCandidates ?? collectRawCandidatesForDeepSearch;
+  const emit = options.onProgress ?? (() => {});
+  const depth = Math.max(1, Math.min(5, options.depth ?? 1));
+  const excludeSet = new Set<string>(
+    (options.excludeUrls ?? []).map((u) => normalizeUrlKey(u)),
+  );
+
+  emit({
+    stage: 'analyzing',
+    step: 1,
+    totalSteps: 2,
+    title: 'GigaChat Быстрый (Lite): разбираем запрос…',
+    detail: 'Исправляем опечатки, определяем формат и подбираем точные поисковые запросы…',
+  });
+
+  let promptTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let usedModel = 'GigaChat-2';
+
+  let intent = parseGigaChatIntent('', query, scope);
+  try {
+    const res = await callChat({
+      model: 'GigaChat-2',
+      temperature: 0.1,
+      maxTokens: 280,
+      timeoutMs: 18_000,
+      messages: [
+        {
+          role: 'system',
+          content: [
+            'Ты быстрый помощник видеопоиска «Кадр». Верни СТРОГО валидный JSON без пояснений и markdown:',
+            '{"contentType":"movie|series|anime|cartoon|video|music","canonicalTitle":"точное русское название","originalTitle":"английское/оригинальное название или пустая строка","searchQueries":["до 3 чистых запросов без лишнего года"]}',
+            'Правила: аниме/манхва («Соло левелинг» -> «Поднятие уровня в одиночку» / «Solo Leveling», «Монолог фармацевта») — ВСЕГДА "anime"; дорамы — ВСЕГДА "series"; не используй двойные кавычки внутри строк.',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: `Категория: ${scope}. Запрос: ${query}`,
+        },
+      ],
+    });
+    promptTokens = res.promptTokens;
+    outputTokens = res.outputTokens;
+    totalTokens = res.totalTokens;
+    if (res.model) usedModel = res.model;
+    intent = parseGigaChatIntent(res.content, query, scope);
+  } catch (err) {
+    console.warn('[GigaChat Fast] Stage 1 fallback to heuristic:', err);
+  }
+
+  const fastQueries: string[] = [];
+  const seenFastQ = new Set<string>();
+  const pushFastQ = (q?: string) => {
+    if (!q) return;
+    const clean = stripYearClutter(q).trim() || q.trim();
+    const key = normalizeTitleKey(clean);
+    if (!clean || !key || seenFastQ.has(key)) return;
+    seenFastQ.add(key);
+    fastQueries.push(clean);
+  };
+  pushFastQ(intent.canonicalTitle);
+  for (const sq of intent.searchQueries) {
+    pushFastQ(sq);
+    if (fastQueries.length >= 3) break;
+  }
+  if (intent.originalTitle && fastQueries.length < 3) {
+    pushFastQ(intent.originalTitle);
+  }
+  if (fastQueries.length === 0) pushFastQ(query);
+
+  const typeLabel = mediaTypeLabel(intent.contentType);
+  emit({
+    stage: 'searching',
+    step: 2,
+    totalSteps: 2,
+    title: `Быстрый поиск по площадкам (${typeLabel})`,
+    detail: `Запросы: ${fastQueries.join(' · ')}`,
+    mediaType: intent.contentType,
+    mediaTypeLabel: typeLabel,
+    queries: fastQueries,
+  });
+
+  const batches = await Promise.all(
+    fastQueries.slice(0, 3).map((q) =>
+      collectCandidates({
+        query: q,
+        scope,
+        mediaType: intent.contentType,
+        depth,
+      }),
+    ),
+  );
+
+  const sourcesSet = new Set<string>();
+  const rawCandidates: VideoSearchResult[] = [];
+  const seenUrls = new Set<string>(excludeSet);
+  for (const b of batches) {
+    for (const s of b.sourcesUsed) sourcesSet.add(s);
+    for (const item of b.candidates) {
+      const k = normalizeUrlKey(item.url);
+      if (seenUrls.has(k)) continue;
+      seenUrls.add(k);
+      rawCandidates.push(item);
+    }
+  }
+
+  const extraTokenTitles =
+    normalizeTitleKey(query) !== normalizeTitleKey(intent.canonicalTitle) ? [query] : [];
+
+  let finalResults = ensureBalancedMultiSourceResults({
+    kept: rawCandidates,
+    candidates: rawCandidates,
+    query,
+    canonicalTitle: intent.canonicalTitle,
+    originalTitle: intent.originalTitle,
+    extraTokenTitles,
+    contentType: intent.contentType,
+    scope,
+    releaseYear: intent.releaseYear,
+  }).slice(0, 36);
+
+  if (!options.deps?.collectCandidates) {
+    finalResults = await filterPlayableRutubeResults(finalResults);
+  }
+
+  const filteredOutCount = Math.max(0, rawCandidates.length - finalResults.length);
+  const correctedQuery =
+    normalizeTitleKey(intent.canonicalTitle) !== normalizeTitleKey(query) &&
+    stripSeasonAndFormatQualifiers(intent.canonicalTitle) !== stripSeasonAndFormatQualifiers(query)
+      ? intent.canonicalTitle
+      : undefined;
+
+  emit({
+    stage: 'done',
+    step: 2,
+    totalSteps: 2,
+    title: 'Быстрый поиск завершён',
+    detail: `Найдено ${finalResults.length} из ${rawCandidates.length} кандидатов.`,
+    mediaType: intent.contentType,
+    mediaTypeLabel: typeLabel,
+    candidatesCount: rawCandidates.length,
+    sourcesCount: sourcesSet.size,
+  });
+
+  return {
+    query,
+    correctedQuery,
+    scope,
+    economyMode: 'gigachat_fast',
+    results: finalResults,
+    sourcesUsed: Array.from(sourcesSet),
+    searchDepth: depth,
+    deepAnalysis: {
+      contentType: intent.contentType,
+      contentTypeLabel: typeLabel,
+      canonicalTitle: intent.canonicalTitle,
+      candidatesChecked: rawCandidates.length,
+      keptCount: finalResults.length,
+      filteredOutCount,
+      isBroadQuery: false,
+    },
+    usage: {
+      promptTokens,
+      outputTokens,
+      totalTokens,
+      model: usedModel,
+      cached: false,
+      estimatedTokensSaved: Math.max(0, AVG_TOKENS_WITHOUT_OPTIMIZATION - totalTokens),
     },
     searchedAt: new Date().toISOString(),
   };

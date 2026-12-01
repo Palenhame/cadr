@@ -1,9 +1,10 @@
-import { type FormEvent, useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   Check,
   Download,
   ExternalLink,
+  Film,
   Heart,
   ListVideo,
   Loader2,
@@ -17,9 +18,12 @@ import type {
   FavoriteItem,
   FavoriteUpsertPayload,
   LibraryVideo,
+  ReleaseStatus,
+  SearchClarificationTurn,
   SearchProgressEvent,
   SearchResponse,
   SearchScope,
+  TitleSuggestionCard,
   VideoQuality,
   VideoSearchResult,
   WatchHistoryItem,
@@ -41,6 +45,8 @@ import { normalizeWatchUrlKey } from '../shared/watchHistory';
 import { HERO_CINEMA_IMAGE, platformAccentClass } from '../lib/covers';
 import { ContinueWatchingCard } from './ContinueWatchingCard';
 import { FavoriteCard } from './FavoriteCard';
+import { SearchClarificationBox } from './SearchClarificationBox';
+import { TitleSuggestionsModal } from './TitleSuggestionsPanel';
 import { VideoThumbnail } from './VideoThumbnail';
 
 interface SearchViewProps {
@@ -59,12 +65,17 @@ interface SearchViewProps {
   searchProgressLog: SearchProgressEvent[];
   searchError: string | null;
   searchResponse: SearchResponse | null;
+  clarifications: SearchClarificationTurn[];
   onSearch: (override?: {
     query?: string;
     economyMode?: EconomyMode;
     forceRefresh?: boolean;
+    clarifications?: SearchClarificationTurn[];
   }) => void;
   onSearchDeeper: () => void;
+  onClarifySearch: (question: string, answer: string) => void;
+  onResetClarifications: () => void;
+  onSelectTitleSuggestion: (suggestion: TitleSuggestionCard) => void;
   library: LibraryVideo[];
   watchHistory: WatchHistoryItem[];
   favorites: FavoriteItem[];
@@ -98,6 +109,51 @@ const SUGGESTED_QUERIES = [
   'Унесённые призраками',
 ];
 
+const RELEASE_STATUS_META: Record<
+  ReleaseStatus,
+  { label: string; dotClass: string; textClass: string }
+> = {
+  released: {
+    label: 'Вышел полностью',
+    dotClass: 'bg-emerald-500',
+    textClass: 'text-emerald-700 dark:text-emerald-400',
+  },
+  ongoing: {
+    label: 'Выходит не полностью (онгоинг)',
+    dotClass: 'bg-amber-500',
+    textClass: 'text-amber-700 dark:text-amber-400',
+  },
+  not_released: {
+    label: 'Ещё не вышел',
+    dotClass: 'bg-violet-500',
+    textClass: 'text-violet-700 dark:text-violet-400',
+  },
+  unknown: {
+    label: 'Дата выхода неизвестна',
+    dotClass: 'bg-slate-400',
+    textClass: 'text-slate-600 dark:text-slate-300',
+  },
+};
+
+function normalizeTitleCoreForDidYouMean(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .replace(/[«»"'`()[\]]/g, '')
+    .replace(
+      /(?<![a-zа-яё0-9])(?:\d{1,2}\s*(?:сезон[а-яё]*|сери[ияй][а-яё]*|част[ьи][а-яё]*|season|part|cour|s\d{1,2}|e\d{1,3})|(?:сезон|серия|часть|season|part|cour)\s*\d{1,2}|s\d{1,2}(?:e\d{1,3})?)(?![a-zа-яё0-9])/gi,
+      ' ',
+    )
+    .replace(
+      /(?<![a-zа-яё0-9])(?:аниме|anime|сериал|series|дорама|dorama|kdrama|cdrama|фильм|movie|film|мультфильм|мультсериал|мультик|cartoon|смотреть|онлайн|бесплатно|все\s+серии|полностью|озвучка|субтитры|hd|1080p|720p|4k)(?![a-zа-яё0-9])/gi,
+      ' ',
+    )
+    .replace(/(?<![a-zа-яё0-9])(?:19\d{2}|20\d{2})(?![a-zа-яё0-9])/g, ' ')
+    .replace(/[-–—:|/.,!?]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function SearchView({
   query,
   onQueryChange,
@@ -114,8 +170,12 @@ export function SearchView({
   searchProgressLog,
   searchError,
   searchResponse,
+  clarifications,
   onSearch,
   onSearchDeeper,
+  onClarifySearch,
+  onResetClarifications,
+  onSelectTitleSuggestion,
   library,
   watchHistory,
   favorites,
@@ -135,12 +195,42 @@ export function SearchView({
 }: SearchViewProps) {
   const [validationError, setValidationError] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(24);
+  const [isSuggestionsModalOpen, setIsSuggestionsModalOpen] = useState(false);
 
   useEffect(() => {
     setVisibleCount((prev) =>
       (searchResponse?.searchDepth ?? 1) > 1 ? Math.max(prev, 36) : 24,
     );
   }, [searchResponse?.searchedAt, searchResponse?.query, searchResponse?.searchDepth]);
+
+  useEffect(() => {
+    const hasSuggestions = Boolean(
+      searchResponse?.titleSuggestions && searchResponse.titleSuggestions.length > 0,
+    );
+    const shouldAutoOpen = Boolean(
+      hasSuggestions && searchResponse?.deepAnalysis?.isBroadQuery === true,
+    );
+    setIsSuggestionsModalOpen(shouldAutoOpen);
+  }, [searchResponse?.searchedAt, searchResponse?.query]);
+
+  const filteredSuggestedTitles = useMemo(() => {
+    const raw = searchResponse?.suggestedTitles;
+    if (!raw || raw.length === 0) return [];
+    const queryCore = normalizeTitleCoreForDidYouMean(searchResponse.query || '');
+    return raw.filter((title) => {
+      const titleCore = normalizeTitleCoreForDidYouMean(title);
+      return !queryCore || titleCore !== queryCore;
+    });
+  }, [searchResponse?.query, searchResponse?.suggestedTitles]);
+
+  const effectiveCorrectedQuery = useMemo(() => {
+    const corrected = searchResponse?.correctedQuery;
+    if (!corrected) return undefined;
+    const queryCore = normalizeTitleCoreForDidYouMean(searchResponse.query || '');
+    const correctedCore = normalizeTitleCoreForDidYouMean(corrected);
+    if (queryCore && correctedCore === queryCore) return undefined;
+    return corrected;
+  }, [searchResponse?.query, searchResponse?.correctedQuery]);
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
@@ -186,8 +276,9 @@ export function SearchView({
                 Фильмы, мультфильмы и аниме без рекламы в один клик
               </h1>
               <p className="max-w-xl text-base leading-relaxed text-slate-600 dark:text-slate-400">
-                Прямой поиск по 11 площадкам за 0 токенов с предпросмотром, выбором серий,
-                автоисправлением опечаток и локальным MP4-плеером.
+                Глубокий поиск через GigaChat с вариантами, кадрами и уточнением запроса или
+                прямой поиск по 11 площадкам за 0 токенов — без рекламы, с выбором серий и
+                локальным плеером.
               </p>
             </div>
 
@@ -258,8 +349,8 @@ export function SearchView({
 
                 <div
                   role="group"
-                  aria-label="Режим экономии токенов"
-                  className="grid grid-cols-2 gap-1 rounded-lg bg-slate-200/70 p-1 sm:inline-flex sm:w-fit sm:flex-wrap sm:items-center dark:bg-slate-800/80"
+                  aria-label="Режим поиска"
+                  className="grid grid-cols-3 gap-1 rounded-lg bg-slate-200/70 p-1 sm:inline-flex sm:w-fit sm:flex-wrap sm:items-center dark:bg-slate-800/80"
                 >
                   <button
                     type="button"
@@ -275,27 +366,15 @@ export function SearchView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onEconomyModeChange('ultra')}
-                    aria-pressed={economyMode === 'ultra'}
+                    onClick={() => onEconomyModeChange('gigachat_fast')}
+                    aria-pressed={economyMode === 'gigachat_fast'}
                     className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
-                      economyMode === 'ultra'
+                      economyMode === 'gigachat_fast'
                         ? 'bg-white text-[#2563EB] shadow-xs dark:bg-[#1E293B] dark:text-blue-400'
                         : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
                     }`}
                   >
-                    ИИ Эконом
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEconomyModeChange('balanced')}
-                    aria-pressed={economyMode === 'balanced'}
-                    className={`min-h-[36px] shrink-0 whitespace-nowrap rounded-md px-3 py-1.5 text-xs font-semibold transition-colors duration-150 ${
-                      economyMode === 'balanced'
-                        ? 'bg-white text-slate-950 shadow-xs dark:bg-[#1E293B] dark:text-white'
-                        : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    ИИ Стандарт
+                    GigaChat Быстрый
                   </button>
                   <button
                     type="button"
@@ -416,8 +495,8 @@ export function SearchView({
 
                 <div
                   role="group"
-                  aria-label="Режим экономии токенов"
-                  className="grid w-full grid-cols-2 gap-1 rounded-lg bg-slate-200/70 p-1 sm:inline-flex sm:w-fit sm:flex-wrap sm:items-center dark:bg-slate-800/80"
+                  aria-label="Режим поиска"
+                  className="grid w-full grid-cols-3 gap-1 rounded-lg bg-slate-200/70 p-1 sm:inline-flex sm:w-fit sm:flex-wrap sm:items-center dark:bg-slate-800/80"
                 >
                   <button
                     type="button"
@@ -433,27 +512,15 @@ export function SearchView({
                   </button>
                   <button
                     type="button"
-                    onClick={() => onEconomyModeChange('ultra')}
-                    aria-pressed={economyMode === 'ultra'}
+                    onClick={() => onEconomyModeChange('gigachat_fast')}
+                    aria-pressed={economyMode === 'gigachat_fast'}
                     className={`min-h-[34px] shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-xs font-semibold transition-colors sm:px-3 ${
-                      economyMode === 'ultra'
+                      economyMode === 'gigachat_fast'
                         ? 'bg-white text-[#2563EB] shadow-xs dark:bg-[#1E293B] dark:text-blue-400'
                         : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
                     }`}
                   >
-                    ИИ Эконом
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onEconomyModeChange('balanced')}
-                    aria-pressed={economyMode === 'balanced'}
-                    className={`min-h-[34px] shrink-0 whitespace-nowrap rounded-md px-2 py-1 text-xs font-semibold transition-colors sm:px-3 ${
-                      economyMode === 'balanced'
-                        ? 'bg-white text-slate-950 shadow-xs dark:bg-[#1E293B] dark:text-white'
-                        : 'text-slate-600 hover:text-slate-950 dark:text-slate-400 dark:hover:text-slate-100'
-                    }`}
-                  >
-                    ИИ Стандарт
+                    GigaChat Быстрый
                   </button>
                   <button
                     type="button"
@@ -697,11 +764,11 @@ export function SearchView({
                     )}
                   </>
                 )}
-                {searchResponse.correctedQuery && (
+                {effectiveCorrectedQuery && (
                   <>
                     <span aria-hidden="true">·</span>
                     <span className="font-medium text-[#2563EB] dark:text-blue-400">
-                      Уточнено: «{searchResponse.correctedQuery}»
+                      Уточнено: «{effectiveCorrectedQuery}»
                     </span>
                   </>
                 )}
@@ -746,6 +813,20 @@ export function SearchView({
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-3">
+                {searchResponse.titleSuggestions && searchResponse.titleSuggestions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSuggestionsModalOpen(true)}
+                    data-testid="open-suggestions-modal-btn"
+                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs font-semibold text-[#2563EB] transition-colors hover:border-[#2563EB] hover:bg-blue-100/70 dark:border-blue-800/80 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:border-blue-500 dark:hover:bg-blue-950/70"
+                  >
+                    <Film className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      Варианты по запросу ({searchResponse.titleSuggestions.length})
+                    </span>
+                  </button>
+                )}
+
                 {searchResponse.usage.cached && (
                   <button
                     type="button"
@@ -786,6 +867,67 @@ export function SearchView({
                 GigaChat: {searchResponse.deepAnalysis.summary}
               </p>
             )}
+
+            {/* Release Status & Verified Reference Sources (Deep Search only) */}
+            {searchResponse.economyMode === 'gigachat' &&
+              (searchResponse.deepAnalysis?.releaseStatusNote ||
+                (searchResponse.deepAnalysis?.referenceLinks &&
+                  searchResponse.deepAnalysis.referenceLinks.length > 0)) && (
+                <div
+                  data-testid="release-status-bar"
+                  className="flex flex-col gap-2 rounded-xl border border-slate-200/90 bg-slate-50/80 px-4 py-3 text-xs dark:border-slate-800 dark:bg-[#0F172A]/80"
+                >
+                  {(searchResponse.deepAnalysis.releaseStatus ||
+                    searchResponse.deepAnalysis.releaseStatusNote) && (
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                      {searchResponse.deepAnalysis.releaseStatus && (
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1.5 font-semibold ${RELEASE_STATUS_META[searchResponse.deepAnalysis.releaseStatus].textClass}`}
+                        >
+                          <span
+                            className={`h-2 w-2 rounded-full ${RELEASE_STATUS_META[searchResponse.deepAnalysis.releaseStatus].dotClass}`}
+                            aria-hidden="true"
+                          />
+                          {RELEASE_STATUS_META[searchResponse.deepAnalysis.releaseStatus].label}
+                        </span>
+                      )}
+                      {searchResponse.deepAnalysis.releaseStatus &&
+                        searchResponse.deepAnalysis.releaseStatusNote && (
+                          <span className="text-slate-400 dark:text-slate-600" aria-hidden="true">
+                            ·
+                          </span>
+                        )}
+                      {searchResponse.deepAnalysis.releaseStatusNote && (
+                        <span className="leading-relaxed text-slate-700 dark:text-slate-300">
+                          {searchResponse.deepAnalysis.releaseStatusNote}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {searchResponse.deepAnalysis.referenceLinks &&
+                    searchResponse.deepAnalysis.referenceLinks.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-slate-500 dark:text-slate-400">
+                        <span className="font-medium text-slate-600 dark:text-slate-400">
+                          Источники справки:
+                        </span>
+                        {searchResponse.deepAnalysis.referenceLinks.map((link) => (
+                          <a
+                            key={link.url}
+                            href={isSafeHttpUrl(link.url) ? link.url : '#'}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            title={link.title}
+                            className="inline-flex items-center gap-1 font-medium text-[#2563EB] underline-offset-2 transition-colors hover:underline dark:text-blue-400"
+                          >
+                            <span>{link.source}</span>
+                            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+                          </a>
+                        ))}
+                      </div>
+                    )}
+                </div>
+              )}
 
             {deeperRoundNotice && !isSearchingDeeper && (
               <p
@@ -857,7 +999,7 @@ export function SearchView({
             )}
 
             {/* Clickable "Возможно, вы имели в виду" title spelling suggestions */}
-            {searchResponse.suggestedTitles && searchResponse.suggestedTitles.length > 0 && (
+            {filteredSuggestedTitles.length > 0 && (
               <div
                 data-testid="did-you-mean-bar"
                 className="flex flex-wrap items-center gap-2 rounded-xl border border-blue-200/80 bg-blue-50/50 px-4 py-3 text-sm dark:border-blue-900/60 dark:bg-blue-950/30"
@@ -866,7 +1008,7 @@ export function SearchView({
                   Возможно, вы имели в виду:
                 </span>
                 <div className="flex flex-wrap items-center gap-2">
-                  {searchResponse.suggestedTitles.map((title) => (
+                  {filteredSuggestedTitles.map((title) => (
                     <button
                       key={title}
                       type="button"
@@ -881,17 +1023,56 @@ export function SearchView({
             )}
           </div>
 
+          {/* Interactive multi-turn dialogue with GigaChat + free-text refinement */}
+          <SearchClarificationBox
+            baseQuery={searchResponse.query}
+            clarification={searchResponse.clarification}
+            appliedClarifications={
+              searchResponse.appliedClarifications && searchResponse.appliedClarifications.length > 0
+                ? searchResponse.appliedClarifications
+                : clarifications
+            }
+            economyMode={searchResponse.economyMode}
+            isSearching={isSearching || isSearchingDeeper}
+            onAnswer={onClarifySearch}
+            onResetClarifications={onResetClarifications}
+          />
+
+          {/* Modal for visual title suggestions: hidden on named titles, auto-opens on free-form queries */}
+          {searchResponse.titleSuggestions && searchResponse.titleSuggestions.length > 0 && (
+            <TitleSuggestionsModal
+              isOpen={isSuggestionsModalOpen}
+              onClose={() => setIsSuggestionsModalOpen(false)}
+              suggestions={searchResponse.titleSuggestions}
+              query={searchResponse.query}
+              isSearching={isSearching || isSearchingDeeper}
+              onSelectTitle={onSelectTitleSuggestion}
+            />
+          )}
+
           {searchResponse.results.length === 0 ? (
             <div className="rounded-2xl border border-slate-200 bg-white px-6 py-12 text-center dark:border-slate-800 dark:bg-[#111827]">
               <p className="text-base font-semibold text-slate-900 dark:text-white">
                 По запросу «{searchResponse.query}» видео не найдено
               </p>
               <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-500 dark:text-slate-400">
-                {searchResponse.suggestedTitles && searchResponse.suggestedTitles.length > 0
-                  ? 'Выберите правильное название из подсказок выше или запустите углублённый поиск сайтов.'
-                  : 'Запустите углублённый поиск по сайтам в сети, уточните формулировку или скачайте ролик напрямую по ссылке.'}
+                {searchResponse.titleSuggestions && searchResponse.titleSuggestions.length > 0
+                  ? 'Откройте «Варианты по запросу» выше, чтобы выбрать нужный тайтл по кадрам и описанию.'
+                  : filteredSuggestedTitles.length > 0
+                    ? 'Выберите правильное название из подсказок выше или запустите углублённый поиск сайтов.'
+                    : 'Запустите углублённый поиск по сайтам в сети, уточните формулировку или скачайте ролик напрямую по ссылке.'}
               </p>
               <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+                {searchResponse.titleSuggestions && searchResponse.titleSuggestions.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setIsSuggestionsModalOpen(true)}
+                    className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#2563EB] px-4 py-2 text-sm font-semibold text-white hover:bg-[#1D4ED8]"
+                  >
+                    <Film className="h-4 w-4" aria-hidden="true" />
+                    <span>Открыть варианты ({searchResponse.titleSuggestions.length})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={onSearchDeeper}
@@ -1056,7 +1237,11 @@ export function SearchView({
                                     ·
                                   </span>
                                   <span className="shrink-0 font-mono whitespace-nowrap tabular-nums">
-                                    {video.episodesCount} сер.
+                                    {video.episodesAired &&
+                                    video.episodesTotal &&
+                                    video.episodesAired < video.episodesTotal
+                                      ? `${video.episodesAired} из ${video.episodesTotal} сер.`
+                                      : `${video.episodesCount} сер.`}
                                   </span>
                                 </>
                               )}
@@ -1102,9 +1287,13 @@ export function SearchView({
                               <Play className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
                               <span>
                                 Смотреть
-                                {video.episodesCount && video.episodesCount > 0
-                                  ? ` · ${video.episodesCount} сер.`
-                                  : ' серии'}
+                                {video.episodesAired &&
+                                video.episodesTotal &&
+                                video.episodesAired < video.episodesTotal
+                                  ? ` · ${video.episodesAired} из ${video.episodesTotal} сер.`
+                                  : video.episodesCount && video.episodesCount > 0
+                                    ? ` · ${video.episodesCount} сер.`
+                                    : ' серии'}
                               </span>
                             </button>
                           ) : savedVideo ? (

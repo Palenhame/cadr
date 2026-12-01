@@ -6,9 +6,11 @@ import type {
   FavoriteUpsertPayload,
   LibraryVideo,
   PreviewInfo,
+  SearchClarificationTurn,
   SearchProgressEvent,
   SearchResponse,
   SearchScope,
+  SelectedTitlePick,
   TokenStats,
   VideoQuality,
   WatchHistoryItem,
@@ -30,6 +32,8 @@ export async function apiSearchVideos(params: {
   forceRefresh?: boolean;
   depth?: number;
   excludeUrls?: string[];
+  clarifications?: SearchClarificationTurn[];
+  selectedTitle?: SelectedTitlePick;
 }): Promise<SearchResponse> {
   const res = await fetch('/api/search', {
     method: 'POST',
@@ -52,6 +56,8 @@ export async function apiSearchVideosStream(
     forceRefresh?: boolean;
     depth?: number;
     excludeUrls?: string[];
+    clarifications?: SearchClarificationTurn[];
+    selectedTitle?: SelectedTitlePick;
   },
   onProgress?: (event: SearchProgressEvent) => void,
   signal?: AbortSignal,
@@ -132,13 +138,18 @@ export async function apiResolvePreview(
   url: string,
   signal?: AbortSignal,
   quality: VideoQuality = 'best',
+  hints?: { title?: string; durationSeconds?: number },
 ): Promise<PreviewInfo> {
-  const res = await fetch(
-    `/api/preview/resolve?url=${encodeURIComponent(url)}&quality=${encodeURIComponent(quality)}`,
-    {
-      signal,
-    },
-  );
+  const qs = new URLSearchParams({ url, quality });
+  if (hints?.title && hints.title.trim()) {
+    qs.set('title', hints.title.trim());
+  }
+  if (typeof hints?.durationSeconds === 'number' && hints.durationSeconds > 0) {
+    qs.set('duration', String(Math.round(hints.durationSeconds)));
+  }
+  const res = await fetch(`/api/preview/resolve?${qs.toString()}`, {
+    signal,
+  });
   return handleJson<PreviewInfo>(res);
 }
 

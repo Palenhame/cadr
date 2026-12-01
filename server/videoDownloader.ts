@@ -229,18 +229,28 @@ export function formatRutubeDetailMessage(detail: unknown): string | undefined {
       const combined = [ruTitle, ruDesc].filter(Boolean).join(' — ');
       if (combined) return combined;
     }
-    for (const field of [obj.title, obj.message, obj.description, obj.name]) {
+    for (const field of [obj.title, obj.message, obj.description]) {
       if (typeof field === 'string' && field.trim().length > 0) {
         return field.trim();
       }
     }
     if (typeof obj.type === 'string') {
-      if (/subscription/i.test(obj.type)) {
-        return 'Это видео на Rutube доступно только по подписке';
+      if (/subscription|paywall|paid/i.test(obj.type)) {
+        return 'Это видео на Rutube доступно только по платной подписке — выберите бесплатный источник из поиска';
       }
-      if (/geo|country|region/i.test(obj.type)) {
-        return 'Видео на Rutube ограничено по региону для сервера';
+      if (/blocking_rule|geo|country|region|copyright|ban/i.test(obj.type)) {
+        return 'Видео на Rutube недоступно по решению правообладателя или из-за региональных ограничений — выберите другой источник';
       }
+    }
+    if (typeof obj.name === 'string' && obj.name.trim().length > 0) {
+      const nameTrim = obj.name.trim();
+      if (/^blocking_rule/i.test(nameTrim)) {
+        return 'Видео на Rutube недоступно по решению правообладателя или из-за региональных ограничений — выберите другой источник';
+      }
+      if (/subscription|start|premier/i.test(nameTrim)) {
+        return 'Это видео на Rutube доступно только по платной подписке — выберите бесплатный источник из поиска';
+      }
+      return nameTrim;
     }
   }
   return undefined;
@@ -2619,7 +2629,33 @@ async function runDownloadPipeline(
       statusDetail: 'Извлечение чистого видеопотока',
     });
 
-    const extracted = await extractStreamForUrl(url, quality, signal, jobId);
+    let extracted: ExtractedStream;
+    try {
+      extracted = await extractStreamForUrl(url, quality, signal, jobId);
+    } catch (extractErr) {
+      const msg = extractErr instanceof Error ? extractErr.message : String(extractErr);
+      const { findFreePlayableMirror, isPaywallOrBlockedError } = await import('./freeMirror.ts');
+      if (!signal.aborted && isPaywallOrBlockedError(msg)) {
+        updateJob(jobId, {
+          status: 'extracting',
+          progress: 7,
+          statusDetail: 'Источник ограничен — ищем бесплатное зеркало без рекламы…',
+        });
+        const mirror = await findFreePlayableMirror({
+          blockedUrl: url,
+          title: input.title,
+          requestedQuality: quality,
+          signal,
+          deps: {
+            extractStream: (u, q, sig) => extractStreamForUrl(u, q, sig, jobId),
+          },
+        });
+        if (!mirror) throw extractErr;
+        extracted = mirror.extracted;
+      } else {
+        throw extractErr;
+      }
+    }
 
     const { usedBytes, remainingBytes } = await getRemainingMediaQuotaBytes(jobId);
     if (remainingBytes < 1024 * 1024) {

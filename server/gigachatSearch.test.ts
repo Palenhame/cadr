@@ -3,8 +3,19 @@ import assert from 'node:assert/strict';
 import type { SearchProgressEvent, VideoSearchResult } from '../src/shared/types.ts';
 import {
   buildCandidateListForGigaChat,
+  DEFAULT_GIGACHAT_MODELS,
   ensureBalancedMultiSourceResults,
+  executeWithModelFallback,
+  extractJsonObject,
+  extractRequestedPart,
   formatGigaChatError,
+  getGigaChatModelChain,
+  GigaChatHttpError,
+  hasContentTypeMismatchInResults,
+  hasJunkVideoInResults,
+  isDialogueTitleSelection,
+  isFormatCompatibleWithContentType,
+  isFranchiseHijackOfQuery,
   isPlayableInApp,
   matchesRequestedSeason,
   parseGigaChatFilterVerdict,
@@ -13,7 +24,12 @@ import {
   resolveGigaChatCaBundle,
   sanitizeCanonicalTitle,
   searchVideosWithGigaChat,
+  searchVideosWithGigaChatFast,
+  stripSeasonAndFormatQualifiers,
+  tokenMatchesText,
 } from './gigachatSearch.ts';
+import { isRutubePaywallChannel } from './directSearch.ts';
+import { isCandidateSuitableForSuggestionFrame, isRealMediaImageUrl } from './webDiscovery.ts';
 
 test('parseGigaChatQueryExpansion extracts canonical and alternate queries from JSON or fenced code blocks', () => {
   const plain = parseGigaChatQueryExpansion(
@@ -899,4 +915,1638 @@ test('ensureBalancedMultiSourceResults for cartoon series keeps BOTH all-episode
   assert.equal(ids[1], 'vk_all_s1');
   assert.ok(ids.indexOf('vk_all_s1') < ids.indexOf('vk_ep1'));
   assert.ok(ids.indexOf('vk_all_s1') < ids.indexOf('rt_ep2'));
+});
+
+test('tokenMatchesText matches Russian case inflections via stemming while still blocking derivational lookalikes', () => {
+  assert.equal(tokenMatchesText('король', 'аватар короля (аниме-сериал, 2017)'), true);
+  assert.equal(tokenMatchesText('короля', 'великий аватар король игры'), true);
+  assert.equal(tokenMatchesText('геймеров', 'дорама про геймера и киберспорт'), true);
+  assert.equal(tokenMatchesText('менталист', 'менталистка, 1 сезон, 1 серия'), false);
+});
+
+test('searchVideosWithGigaChat preserves multi-word query ("Аватар король") instead of collapsing to James Cameron "Аватар"', async () => {
+  let chatCalls = 0;
+
+  const response = await searchVideosWithGigaChat('Аватар король', 'priority', {
+    deps: {
+      reconEntity: async () => ({
+        inferredTypeHint: 'series',
+        resolvedTitles: ['Аватар короля'],
+        facts: [
+          {
+            source: 'ru.wikipedia.org',
+            title: 'Аватар короля — Википедия',
+            snippet: 'Китайское дунхуа и дорама о киберспорте (Quan Zhi Gao Shou).',
+          },
+        ],
+      }),
+      callChat: async () => {
+        chatCalls += 1;
+        if (chatCalls === 1) {
+          // Simulate GigaChat mistakenly dropping "король" and collapsing to "Аватар"
+          return {
+            content: JSON.stringify({
+              contentType: 'movie',
+              isBroadQuery: false,
+              canonicalTitle: 'Аватар',
+              originalTitle: 'Avatar',
+              didYouMean: ['Аватар', 'Аватар короля'],
+              titleSuggestions: [
+                {
+                  title: 'Аватар короля',
+                  originalTitle: 'The King\'s Avatar',
+                  contentType: 'series',
+                  year: '2019',
+                  country: 'Китай',
+                  episodesInfo: '40 серий',
+                  description: 'Китайская дорама о легендарном киберспортсмене Е Сю.',
+                  searchQuery: 'Аватар короля дорама',
+                },
+              ],
+              clarification: {
+                question: 'Вас интересует китайская дорама с актёрами или аниме-сериал?',
+                options: [
+                  { label: 'Китайская дорама (2019)', answer: 'Китайская дорама Аватар короля 2019 с актёрами' },
+                  { label: 'Аниме-сериал (2017–2024)', answer: 'Аниме-сериал Аватар короля 2017' },
+                ],
+              },
+              searchQueries: ['Аватар 2009 фильм'],
+            }),
+            model: 'GigaChat',
+            promptTokens: 90,
+            outputTokens: 60,
+            totalTokens: 150,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Найдены плейлисты «Аватар короля» (аниме и дорама), фильм «Аватар» отсеян.',
+            keep: [
+              { id: 1, tag: 'Плейлист · 41 сер.' },
+              { id: 2, tag: 'Дорама · 40 сер.' },
+            ],
+          }),
+          model: 'GigaChat',
+          promptTokens: 140,
+          outputTokens: 40,
+          totalTokens: 180,
+        };
+      },
+      collectCandidates: async () => ({
+        candidates: [
+          {
+            id: 'vk_cameron_avatar',
+            title: 'Аватар (2009) Полный фильм 4K',
+            url: 'https://vkvideo.ru/video-1_999',
+            platform: 'vk',
+            channel: 'Кино',
+            duration: '2:46:43',
+            durationSeconds: 10003,
+            downloadableHint: 'extractor',
+          },
+        ],
+        sourcesUsed: ['VK Видео'],
+      }),
+      discoverOpenWeb: async () => ({
+        candidates: [
+          {
+            id: 'rt_plst_anime',
+            title: 'Аватар короля (аниме-сериал, 2017)',
+            url: 'https://rutube.ru/plst/1001/',
+            platform: 'rutube',
+            channel: 'Плейлист Rutube · 41 сер.',
+            duration: '41 сер.',
+            episodesCount: 41,
+            hasEpisodes: true,
+            downloadableHint: 'extractor',
+          },
+          {
+            id: 'rt_plst_dorama',
+            title: 'Аватар короля - 1 сезон / Quan zhi gao shou',
+            url: 'https://rutube.ru/plst/1002/',
+            platform: 'rutube',
+            channel: 'Плейлист Rutube · 40 сер.',
+            duration: '40 сер.',
+            episodesCount: 40,
+            hasEpisodes: true,
+            downloadableHint: 'extractor',
+          },
+        ],
+        sourcesUsed: ['Плейлисты Rutube'],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+    },
+  });
+
+  // Safeguard 1 must restore "Аватар короля" instead of James Cameron's "Аватар"
+  assert.equal(response.deepAnalysis?.canonicalTitle, 'Аватар короля');
+  assert.equal(response.deepAnalysis?.contentType, 'series');
+  assert.ok(!response.results.some((r) => r.id === 'vk_cameron_avatar'));
+  assert.ok(!response.results.some((r) => r.id === 'rt_plst_anime'));
+  assert.ok(response.results.some((r) => r.id === 'rt_plst_dorama'));
+  assert.equal(response.clarification?.options.length, 2);
+});
+
+test('searchVideosWithGigaChat handles broad dorama query with visual titleSuggestions, frames, clarification, and Q&A context', async () => {
+  const capturedPrompts: string[] = [];
+  let chatCalls = 0;
+
+  const response = await searchVideosWithGigaChat('дорама про геймеров', 'priority', {
+    clarifications: [
+      { question: 'Какой жанр ближе?', answer: 'Китайские дорамы про киберспорт с романтикой' },
+    ],
+    deps: {
+      callChat: async ({ messages }) => {
+        chatCalls += 1;
+        capturedPrompts.push(messages.map((m) => m.content).join('\n'));
+        if (chatCalls === 1) {
+          return {
+            content: JSON.stringify({
+              contentType: 'series',
+              isBroadQuery: true,
+              canonicalTitle: 'Влюбиться в твою улыбку',
+              originalTitle: 'Falling Into Your Smile',
+              didYouMean: ['Влюбиться в твою улыбку', 'Аватар короля', 'Геймеры - Википедия'],
+              titleSuggestions: [
+                {
+                  title: 'Влюбиться в твою улыбку',
+                  originalTitle: 'Falling Into Your Smile',
+                  contentType: 'series',
+                  year: '2021',
+                  country: 'Китай',
+                  episodesInfo: '31 серия',
+                  description: 'Девушка-геймер попадает в топ-команду по киберспорту и влюбляется в капитана.',
+                  matchReason: 'Топ-дорама про киберспорт и романтику',
+                  searchQuery: 'Влюбиться в твою улыбку дорама',
+                },
+                {
+                  title: 'Аватар короля',
+                  originalTitle: 'The King\'s Avatar',
+                  contentType: 'series',
+                  year: '2019',
+                  country: 'Китай',
+                  episodesInfo: '40 серий',
+                  description: 'Легендарный про-игрок возвращается в киберспорт с новой командой.',
+                  matchReason: 'Культовая китайская дорама про геймеров',
+                  searchQuery: 'Аватар короля дорама',
+                },
+              ],
+              clarification: {
+                question: 'Уточнить озвучку или страну?',
+                options: [
+                  { label: 'С русской озвучкой', answer: 'Только с русской озвучкой', hint: 'SoftBox, Дублик и др.' },
+                  { label: 'Только Южная Корея', answer: 'Южнокорейские дорамы про игры' },
+                ],
+              },
+              searchQueries: [
+                'Влюбиться в твою улыбку дорама все серии',
+                'Аватар короля дорама все серии',
+              ],
+            }),
+            model: 'GigaChat',
+            promptTokens: 120,
+            outputTokens: 150,
+            totalTokens: 270,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Подобраны популярные китайские дорамы про киберспорт.',
+            keep: [
+              { id: 1, tag: 'Плейлист · 31 сер.' },
+              { id: 2, tag: 'Плейлист · 40 сер.' },
+            ],
+          }),
+          model: 'GigaChat',
+          promptTokens: 150,
+          outputTokens: 50,
+          totalTokens: 200,
+        };
+      },
+      collectCandidates: async () => ({
+        candidates: [
+          {
+            id: 'rt_smile',
+            title: 'Влюбиться в твою улыбку — все серии (дорама)',
+            url: 'https://rutube.ru/plst/2001/',
+            platform: 'rutube',
+            channel: 'Плейлист Rutube · 31 сер.',
+            duration: '31 сер.',
+            episodesCount: 31,
+            hasEpisodes: true,
+            thumbnail: 'https://pic.rutubelist.ru/video/smile1.jpg',
+            downloadableHint: 'extractor',
+          },
+          {
+            id: 'rt_king',
+            title: 'Аватар короля — 1 сезон дорама',
+            url: 'https://rutube.ru/plst/2002/',
+            platform: 'rutube',
+            channel: 'Плейлист Rutube · 40 сер.',
+            duration: '40 сер.',
+            episodesCount: 40,
+            hasEpisodes: true,
+            thumbnail: 'https://pic.rutubelist.ru/video/king1.jpg',
+            downloadableHint: 'extractor',
+          },
+        ],
+        sourcesUsed: ['Плейлисты Rutube'],
+      }),
+      discoverOpenWeb: async () => ({
+        candidates: [],
+        sourcesUsed: [],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+      enrichSuggestions: async (cards) =>
+        cards.map((card, i) => ({
+          ...card,
+          frames: [`https://example.com/still_${i}_1.jpg`, `https://example.com/still_${i}_2.jpg`],
+        })),
+    },
+  });
+
+  // Clarifications context was injected into Stage 1 prompt
+  assert.match(capturedPrompts[0], /Китайские дорамы про киберспорт с романтикой/);
+  // Classified as series + broad query
+  assert.equal(response.deepAnalysis?.contentType, 'series');
+  assert.equal(response.deepAnalysis?.isBroadQuery, true);
+  // Generic Wikipedia garbage stripped from suggestedTitles
+  assert.ok(!response.suggestedTitles?.some((t) => /википедия|геймеры/i.test(t)));
+  // Visual titleSuggestions enriched with frames
+  assert.equal(response.titleSuggestions?.length, 2);
+  assert.equal(response.titleSuggestions?.[0].frames.length, 2);
+  // Multi-title results preserved BOTH doramas
+  assert.equal(response.results.length, 2);
+  assert.ok(response.results.some((r) => r.id === 'rt_smile'));
+  assert.ok(response.results.some((r) => r.id === 'rt_king'));
+  // Applied clarifications echoed back
+  assert.equal(response.appliedClarifications?.length, 1);
+  assert.equal(response.clarification?.options.length, 2);
+});
+
+test('extractJsonObject recovers from unescaped Russian inner quotes and truncated LLM JSON', () => {
+  const withInnerQuotes = `{
+    "contentType": "series",
+    "isBroadQuery": true,
+    "canonicalTitle": "Аватар короля",
+    "titleSuggestions": [
+      {
+        "title": "Аватар короля",
+        "description": "Китайская дорама "Аватар короля" про легендарного геймера в игре "Слава"."
+      }
+    ]
+  }`;
+  const parsed1 = extractJsonObject(withInnerQuotes);
+  assert.ok(parsed1);
+  assert.equal(parsed1.canonicalTitle, 'Аватар короля');
+  assert.equal(Array.isArray(parsed1.titleSuggestions), true);
+  assert.equal((parsed1.titleSuggestions as unknown[]).length, 1);
+
+  const truncated = `{"contentType":"series","isBroadQuery":true,"canonicalTitle":"Влюбиться в твою улыбку","titleSuggestions":[{"title":"Влюбиться в твою улыбку","description":"Дорама про киберспорт"}],"clarification":{"question":"Какой формат?","options":[{"label":"Китай","answer":"Китайская дорама"`;
+  const parsed2 = extractJsonObject(truncated);
+  assert.ok(parsed2);
+  assert.equal(parsed2.canonicalTitle, 'Влюбиться в твою улыбку');
+  assert.equal((parsed2.titleSuggestions as unknown[]).length, 1);
+});
+
+test('isPlayableInApp rejects non-video VK/Rutube/Dailymotion landing pages and accepts real playable IDs', () => {
+  const base: VideoSearchResult = {
+    id: 't1',
+    title: 'Киберкраш: Влюбиться в твою улыбку',
+    url: 'https://vkvideo.ru/series/kiberkrash',
+    platform: 'vk',
+    channel: 'vkvideo.ru',
+    duration: '—',
+    downloadableHint: 'extractor',
+  };
+  assert.equal(isPlayableInApp(base), false);
+  assert.equal(
+    isPlayableInApp({ ...base, url: 'https://vkvideo.ru/catalog/serialy' }),
+    false,
+  );
+  assert.equal(
+    isPlayableInApp({ ...base, url: 'https://vkvideo.ru/playlist/-123_456' }),
+    false,
+  );
+  assert.equal(
+    isPlayableInApp({ ...base, url: 'https://vkvideo.ru/video-220018529_456243210' }),
+    true,
+  );
+  assert.equal(
+    isPlayableInApp({ ...base, platform: 'rutube', url: 'https://rutube.ru/channel/12345/' }),
+    false,
+  );
+  assert.equal(
+    isPlayableInApp({
+      ...base,
+      platform: 'rutube',
+      url: 'https://rutube.ru/video/11112222333344445555666677778888/',
+    }),
+    true,
+  );
+  assert.equal(
+    isPlayableInApp({ ...base, platform: 'rutube', url: 'https://rutube.ru/plst/999001/' }),
+    true,
+  );
+  assert.equal(
+    isPlayableInApp({ ...base, platform: 'dailymotion', url: 'https://www.dailymotion.com/search/test' }),
+    false,
+  );
+  assert.equal(
+    isPlayableInApp({ ...base, platform: 'dailymotion', url: 'https://www.dailymotion.com/video/x8abcde' }),
+    true,
+  );
+});
+
+test('ensureBalancedMultiSourceResults matches colon-split subtitles and blocks reaction channels & fan clips', () => {
+  const candidates: VideoSearchResult[] = [
+    {
+      id: 'vk_broken_landing',
+      title: 'Киберкраш: Влюбиться в твою улыбку (сериал, 2021) - VK Видео',
+      url: 'https://vkvideo.ru/series/kiberkrash',
+      platform: 'vk',
+      channel: 'vkvideo.ru',
+      duration: '—',
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_streamer_reaction',
+      title: 'Киберкраш влюбится в твою улыбку',
+      url: 'https://vkvideo.ru/video-99_1',
+      platform: 'vk',
+      channel: 'ЛитОбзор / ЛитПозор (Сергей Агарков)',
+      duration: '7:24:37',
+      durationSeconds: 26677,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_fan_clip',
+      title: 'Клип на дораму "Влюбиться в твою улыбку"',
+      url: 'https://vkvideo.ru/video-99_2',
+      platform: 'vk',
+      channel: 'Марэ Пэт',
+      duration: '13:05',
+      durationSeconds: 785,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_unlabeled_short_clip',
+      title: 'влюбиться в твою улыбку',
+      url: 'https://vkvideo.ru/video-99_4',
+      platform: 'vk',
+      channel: 'Марэ Пэт',
+      duration: '14:40',
+      durationSeconds: 880,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_streamer_talkshow',
+      title: 'Киберкраш VS Правила стрима | Актёры дубляжа, стримеры и просто хорошие люди',
+      url: 'https://vkvideo.ru/video-99_5',
+      platform: 'vk',
+      channel: 'DEEP',
+      duration: '1:44:35',
+      durationSeconds: 6275,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'rt_plst_smile',
+      title: 'Влюбиться в твою улыбку — все серии',
+      url: 'https://rutube.ru/plst/454545/',
+      platform: 'rutube',
+      channel: 'Плейлист Rutube · 31 сер.',
+      duration: '31 сер.',
+      episodesCount: 31,
+      hasEpisodes: true,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_cybercrush_ep1',
+      title: 'Киберкраш 1 сезон 1 серия',
+      url: 'https://vkvideo.ru/video-99_3',
+      platform: 'vk',
+      channel: 'Дорама ТВ',
+      duration: '46:12',
+      durationSeconds: 2772,
+      downloadableHint: 'extractor',
+    },
+  ];
+
+  const balanced = ensureBalancedMultiSourceResults({
+    kept: candidates,
+    candidates,
+    query: 'Киберкраш: Влюбиться в твою улыбку дорама 2024',
+    canonicalTitle: 'Киберкраш: Влюбиться в твою улыбку',
+    contentType: 'series',
+    scope: 'priority',
+  });
+
+  const ids = balanced.map((r) => r.id);
+  assert.ok(!ids.includes('vk_broken_landing'), 'broken VK landing page must be rejected');
+  assert.ok(!ids.includes('vk_streamer_reaction'), 'ЛитОбзор streamer reaction must be rejected');
+  assert.ok(!ids.includes('vk_fan_clip'), 'Клип на дораму fan edit must be rejected');
+  assert.ok(!ids.includes('vk_unlabeled_short_clip'), 'unlabeled 14-min clip for live-action series must be rejected');
+  assert.ok(!ids.includes('vk_streamer_talkshow'), 'streamer/dubbing-actor talk show must be rejected');
+  assert.ok(ids.includes('rt_plst_smile'), 'colon-split subtitle Влюбиться в твою улыбку must match');
+  assert.ok(ids.includes('vk_cybercrush_ep1'), 'colon-split distinctive prefix Киберкраш must match');
+});
+
+test('searchVideosWithGigaChat honors user clarifications without Safeguard 1 reverting to noisy initial query', async () => {
+  let chatCalls = 0;
+  let capturedReconQuery = '';
+  const collectedQueries: string[] = [];
+
+  const response = await searchVideosWithGigaChat(
+    'Киберкраш: Влюбиться в твою улыбку дорама 2024',
+    'priority',
+    {
+      clarifications: [
+        {
+          question: 'Уточнение',
+          answer: 'Влюбиться в твою улыбку 2021 русская озвучка',
+        },
+      ],
+      deps: {
+        reconEntity: async (q) => {
+          capturedReconQuery = q;
+          return {
+            inferredTypeHint: 'series',
+            resolvedTitles: ['Влюбиться в твою улыбку'],
+            facts: [
+              {
+                source: 'ru.wikipedia.org',
+                title: 'Влюбиться в твою улыбку — Википедия',
+                snippet: 'Китайская киберспортивная дорама 2021 года (31 серия).',
+              },
+            ],
+          };
+        },
+        callChat: async () => {
+          chatCalls += 1;
+          if (chatCalls === 1) {
+            return {
+              content: JSON.stringify({
+                contentType: 'series',
+                isBroadQuery: false,
+                canonicalTitle: 'Влюбиться в твою улыбку',
+                originalTitle: 'Falling Into Your Smile',
+                releaseYear: '2021',
+                seasonsInfo: '31 серия',
+                didYouMean: ['Влюбиться в твою улыбку'],
+                titleSuggestions: [
+                  {
+                    title: 'Влюбиться в твою улыбку',
+                    originalTitle: 'Falling Into Your Smile',
+                    contentType: 'series',
+                    year: '2021',
+                    country: 'Китай',
+                    episodesInfo: '31 серия',
+                    description: 'Китайская дорама о первой девушке в мужской киберспортивной команде.',
+                    searchQuery: 'Влюбиться в твою улыбку дорама',
+                  },
+                ],
+                clarification: null,
+                searchQueries: ['Влюбиться в твою улыбку 2021 все серии'],
+                webQueries: ['Влюбиться в твою улыбку rutube плейлист'],
+              }),
+              model: 'GigaChat-2',
+              promptTokens: 100,
+              outputTokens: 60,
+              totalTokens: 160,
+            };
+          }
+          return {
+            content: JSON.stringify({
+              summary: 'Найдена дорама «Влюбиться в твою улыбку» (2021) с русской озвучкой.',
+              keep: [{ id: 1, tag: 'Плейлист · 31 сер.' }],
+            }),
+            model: 'GigaChat-2',
+            promptTokens: 120,
+            outputTokens: 40,
+            totalTokens: 160,
+          };
+        },
+        collectCandidates: async ({ query }) => {
+          collectedQueries.push(query);
+          return {
+            candidates: [
+              {
+                id: 'rt_plst_smile_2021',
+                title: 'Влюбиться в твою улыбку (2021) — все 31 серии',
+                url: 'https://rutube.ru/plst/777888/',
+                platform: 'rutube',
+                channel: 'Плейлист Rutube · 31 сер.',
+                duration: '31 сер.',
+                episodesCount: 31,
+                hasEpisodes: true,
+                downloadableHint: 'extractor',
+              },
+            ],
+            sourcesUsed: ['Rutube'],
+          };
+        },
+        discoverOpenWeb: async () => ({
+          candidates: [],
+          sourcesUsed: [],
+          parsedSitesCount: 0,
+          parsedWithEpisodesCount: 0,
+        }),
+      },
+    },
+  );
+
+  // Stage 0 recon received a clean query without parentheses or stale "2024"
+  assert.ok(!capturedReconQuery.includes('('));
+  assert.ok(!capturedReconQuery.includes('2024'));
+  assert.match(capturedReconQuery, /Влюбиться в твою улыбку/i);
+
+  // Safeguard 1 did NOT revert canonicalTitle back to "Киберкраш: Влюбиться в твою улыбку дорама 2024"
+  assert.equal(response.deepAnalysis?.canonicalTitle, 'Влюбиться в твою улыбку');
+
+  // Safeguard 4 generated clean year-free search queries
+  assert.ok(
+    collectedQueries.some((q) => q === 'Влюбиться в твою улыбку все серии'),
+    `expected clean year-free query in ${JSON.stringify(collectedQueries)}`,
+  );
+
+  // Playable playlist was returned!
+  assert.equal(response.results.length, 1);
+  assert.equal(response.results[0].id, 'rt_plst_smile_2021');
+});
+
+test('isFranchiseHijackOfQuery blocks Аватар короля -> Аватар: Легенда об Аанге while preserving genuine typo fixes', () => {
+  assert.equal(isFranchiseHijackOfQuery('Аватар короля', 'Аватар: Легенда об Аанге'), true);
+  assert.equal(isFranchiseHijackOfQuery('Аватар короля', 'Аватар Легенда об Аанге'), true);
+  assert.equal(isFranchiseHijackOfQuery('Аватар король', 'Аватар'), true);
+  assert.equal(
+    isFranchiseHijackOfQuery('Аватар короля', 'The King’s Avatar', [
+      'The King’s Avatar («Аватар короля») — китайский веб-роман и сериал',
+    ]),
+    true,
+  );
+  // Valid same-length typo/mixed-up title correction must STILL be allowed
+  assert.equal(isFranchiseHijackOfQuery('глубоководный рубеж', 'Глубоководный горизонт'), false);
+  // Exact match and valid colon-subtitle trim must be allowed
+  assert.equal(isFranchiseHijackOfQuery('Аватар короля', 'Аватар короля'), false);
+  assert.equal(
+    isFranchiseHijackOfQuery('Киберкраш: Влюбиться в твою улыбку', 'Влюбиться в твою улыбку'),
+    false,
+  );
+});
+
+test('searchVideosWithGigaChat prevents Аватар короля from being hijacked into Аватар: Легенда об Аанге', async () => {
+  let chatCalls = 0;
+
+  const response = await searchVideosWithGigaChat('Аватар короля', 'priority', {
+    deps: {
+      reconEntity: async () => ({
+        inferredTypeHint: 'series',
+        resolvedTitles: ['The King’s Avatar', 'Аватар короля'],
+        dossierSummary:
+          'The King’s Avatar: Quan Zhi Gao Shou («Аватар короля») — китайский веб-роман, аниме и дорама о киберспорте.',
+        facts: [
+          {
+            source: 'kinopoisk.ru',
+            title: 'Аватар короля (сериал 2019) - Кинопоиск',
+            snippet: 'Китайская дорама о киберспортсмене Е Сю.',
+          },
+        ],
+      }),
+      callChat: async () => {
+        chatCalls += 1;
+        if (chatCalls === 1) {
+          return {
+            content: JSON.stringify({
+              contentType: 'series',
+              isBroadQuery: false,
+              canonicalTitle: 'Аватар: Легенда об Аанге',
+              originalTitle: 'Avatar: The Last Airbender',
+              didYouMean: ['Аватар: Легенда об Аанге'],
+              titleSuggestions: [
+                {
+                  title: 'Аватар: Легенда об Аанге',
+                  originalTitle: 'Avatar: The Last Airbender',
+                  contentType: 'series',
+                  year: '2024',
+                  country: 'США',
+                  description: 'История мага воздуха Аанга.',
+                  searchQuery: 'Аватар: Легенда об Аанге',
+                },
+              ],
+              searchQueries: ['Аватар: Легенда об Аанге все серии'],
+            }),
+            model: 'GigaChat-2',
+            promptTokens: 80,
+            outputTokens: 60,
+            totalTokens: 140,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Найдены плейлисты «Аватар короля».',
+            keep: [{ id: 1, tag: 'Плейлист · 40 сер.' }],
+          }),
+          model: 'GigaChat-2',
+          promptTokens: 100,
+          outputTokens: 30,
+          totalTokens: 130,
+        };
+      },
+      collectCandidates: async () => ({
+        candidates: [
+          {
+            id: 'vk_aang',
+            title: 'Аватар: Легенда об Аанге 1 сезон все серии',
+            url: 'https://vkvideo.ru/video-1_777',
+            platform: 'vk',
+            channel: 'Кино',
+            duration: '7:14:06',
+            durationSeconds: 26046,
+            downloadableHint: 'extractor',
+          },
+          {
+            id: 'rt_kings_avatar',
+            title: 'Аватар короля (2019) — все 40 серий',
+            url: 'https://rutube.ru/plst/888999/',
+            platform: 'rutube',
+            channel: 'Плейлист Rutube · 40 сер.',
+            duration: '40 сер.',
+            episodesCount: 40,
+            hasEpisodes: true,
+            downloadableHint: 'extractor',
+          },
+        ],
+        sourcesUsed: ['VK Видео', 'Rutube'],
+      }),
+      discoverOpenWeb: async () => ({
+        candidates: [],
+        sourcesUsed: [],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+    },
+  });
+
+  assert.equal(response.deepAnalysis?.canonicalTitle, 'Аватар короля');
+  assert.ok(
+    !response.suggestedTitles?.some((t) => /аанг/i.test(t)),
+    'Аватар: Легенда об Аанге must be stripped from suggestedTitles',
+  );
+  assert.ok(
+    !response.titleSuggestions?.some((s) => /аанг/i.test(s.title)),
+    'Hijacked Аватар: Легенда об Аанге card must be stripped from titleSuggestions',
+  );
+  assert.equal(response.results.length, 1);
+  assert.equal(response.results[0].id, 'rt_kings_avatar');
+});
+
+test('getGigaChatModelChain prioritizes GigaChat-3-Ultra and respects custom env override', () => {
+  assert.deepEqual(getGigaChatModelChain(''), [
+    'GigaChat-3-Ultra',
+    'GigaChat-2-Max',
+    'GigaChat-2-Pro',
+    'GigaChat-2',
+  ]);
+  assert.deepEqual(getGigaChatModelChain('GigaChat-2-Max'), [
+    'GigaChat-2-Max',
+    'GigaChat-3-Ultra',
+    'GigaChat-2-Pro',
+    'GigaChat-2',
+  ]);
+});
+
+test('executeWithModelFallback falls back cleanly across Ultra -> Max -> Pro -> Lite and remembers cooldowns', async () => {
+  const attempted: string[] = [];
+  const cooldowns = new Map<string, number>();
+
+  const result1 = await executeWithModelFallback({
+    models: [...DEFAULT_GIGACHAT_MODELS],
+    cooldownMap: cooldowns,
+    cooldownMs: 60_000,
+    now: 1_000,
+    attempt: async (model) => {
+      attempted.push(model);
+      if (model === 'GigaChat-3-Ultra') {
+        throw new GigaChatHttpError(model, 429, 'quota exceeded');
+      }
+      return { ok: true, model };
+    },
+  });
+
+  assert.deepEqual(attempted, ['GigaChat-3-Ultra', 'GigaChat-2-Max']);
+  assert.equal(result1.model, 'GigaChat-2-Max');
+  assert.ok((cooldowns.get('GigaChat-3-Ultra') ?? 0) > 1_000);
+
+  // Subsequent call within cooldown window jumps straight to GigaChat-2-Max without retrying Ultra
+  attempted.length = 0;
+  const result2 = await executeWithModelFallback({
+    models: [...DEFAULT_GIGACHAT_MODELS],
+    cooldownMap: cooldowns,
+    cooldownMs: 60_000,
+    now: 10_000,
+    attempt: async (model) => {
+      attempted.push(model);
+      return { ok: true, model };
+    },
+  });
+
+  assert.deepEqual(attempted, ['GigaChat-2-Max']);
+  assert.equal(result2.model, 'GigaChat-2-Max');
+
+  // HTTP 401 auth errors do NOT fallback across models
+  await assert.rejects(
+    () =>
+      executeWithModelFallback({
+        models: ['GigaChat-3-Ultra', 'GigaChat-2-Max'],
+        cooldownMap: new Map(),
+        attempt: async (model) => {
+          throw new GigaChatHttpError(model, 401, 'unauthorized');
+        },
+      }),
+    /HTTP 401/,
+  );
+});
+
+test('searchVideosWithGigaChat passes true multi-turn dialogue history and honors format pivot from dorama to anime', async () => {
+  const capturedStage1Messages: Array<{ role: string; content: string }> = [];
+  let capturedReconQuery = '';
+  let chatCalls = 0;
+
+  const response = await searchVideosWithGigaChat('дорама про геймеров', 'priority', {
+    clarifications: [
+      {
+        question: 'Вас интересует китайская дорама или аниме?',
+        answer: 'нет, хочу аниме Аватар короля 2017',
+        assistantSummary: 'Показаны китайские дорамы про киберспорт.',
+        shownTitles: ['Влюбиться в твою улыбку', 'Лёгкая улыбка покоряет мир'],
+        shownVideoTitles: ['Влюбиться в твою улыбку — 1 серия'],
+        contentType: 'series',
+      },
+    ],
+    deps: {
+      reconEntity: async (q) => {
+        capturedReconQuery = q;
+        return {
+          inferredTypeHint: 'anime',
+          resolvedTitles: ['Аватар короля'],
+          facts: [
+            {
+              source: 'ru.wikipedia.org',
+              title: 'Аватар короля — Википедия',
+              snippet: 'Китайское дунхуа-аниме 2017 года о киберспорте.',
+            },
+          ],
+        };
+      },
+      callChat: async ({ messages }) => {
+        chatCalls += 1;
+        if (chatCalls === 1) {
+          capturedStage1Messages.push(...messages);
+          return {
+            content: JSON.stringify({
+              contentType: 'anime',
+              isBroadQuery: false,
+              canonicalTitle: 'Аватар короля',
+              originalTitle: "The King's Avatar",
+              releaseYear: '2017',
+              seasonsInfo: '3 сезона',
+              didYouMean: ['Аватар короля'],
+              titleSuggestions: [
+                {
+                  title: 'Аватар короля',
+                  originalTitle: "The King's Avatar",
+                  contentType: 'anime',
+                  year: '2017',
+                  country: 'Китай',
+                  episodesInfo: '41 серия',
+                  description: 'Аниме-адаптация о легендарном про-игроке Е Сю в игре Слава.',
+                  searchQuery: 'Аватар короля аниме',
+                },
+              ],
+              clarification: null,
+              searchQueries: ['Аватар короля аниме', 'Аватар короля все серии'],
+            }),
+            model: 'GigaChat-3-Ultra',
+            promptTokens: 210,
+            outputTokens: 120,
+            totalTokens: 330,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Подобрано аниме «Аватар короля» (2017) по вашему уточнению.',
+            keep: [{ id: 1, tag: 'Аниме · 41 сер.' }],
+          }),
+          model: 'GigaChat-3-Ultra',
+          promptTokens: 160,
+          outputTokens: 45,
+          totalTokens: 205,
+        };
+      },
+      collectCandidates: async () => ({
+        candidates: [
+          {
+            id: 'rt_anime_king',
+            title: 'Аватар короля (аниме-сериал, 2017) — все серии',
+            url: 'https://rutube.ru/plst/454545/',
+            platform: 'rutube',
+            channel: 'Плейлист Rutube · 41 сер.',
+            duration: '41 сер.',
+            episodesCount: 41,
+            hasEpisodes: true,
+            downloadableHint: 'extractor',
+          },
+        ],
+        sourcesUsed: ['Плейлисты Rutube'],
+      }),
+      discoverOpenWeb: async () => ({
+        candidates: [],
+        sourcesUsed: [],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+    },
+  });
+
+  // Recon query pivoted cleanly without keeping conflicting "дорама про геймеров"
+  assert.equal(capturedReconQuery, 'аниме Аватар короля 2017');
+  // Stage 1 received real multi-turn messages: system -> user -> assistant -> user
+  assert.deepEqual(
+    capturedStage1Messages.map((m) => m.role),
+    ['system', 'user', 'assistant', 'user'],
+  );
+  assert.match(capturedStage1Messages[2].content, /Влюбиться в твою улыбку/);
+  assert.match(capturedStage1Messages[3].content, /нет, хочу аниме Аватар короля 2017/);
+  // Safeguard 3 honored the explicit anime pivot instead of forcing "series" from initial "дорама"
+  assert.equal(response.deepAnalysis?.contentType, 'anime');
+  assert.equal(response.deepAnalysis?.canonicalTitle, 'Аватар короля');
+  assert.equal(response.usage.model, 'GigaChat-3-Ultra');
+  assert.equal(response.results.length, 1);
+  assert.equal(response.results[0].id, 'rt_anime_king');
+});
+
+test('isFormatCompatibleWithContentType and ensureBalancedMultiSourceResults keep anime out of dorama/series results and rank dorama 2019 first', () => {
+  const animePlst: VideoSearchResult = {
+    id: 'rt_anime_41',
+    title: 'Аватар короля (аниме-сериал, 2017)',
+    url: 'https://rutube.ru/plst/111111/',
+    platform: 'rutube',
+    channel: 'Плейлист Rutube · 41 сер.',
+    duration: '41 сер.',
+    episodesCount: 41,
+    hasEpisodes: true,
+    downloadableHint: 'extractor',
+  };
+  const animePlst2: VideoSearchResult = {
+    id: 'rt_anime_all',
+    title: 'Аниме Аватар короля – все серии / Quan zhi gao shou',
+    url: 'https://rutube.ru/plst/222222/',
+    platform: 'rutube',
+    channel: 'Плейлист Rutube · 41 сер.',
+    duration: '41 сер.',
+    episodesCount: 41,
+    hasEpisodes: true,
+    downloadableHint: 'extractor',
+  };
+  const doramaPlst: VideoSearchResult = {
+    id: 'rt_dorama_40',
+    title: 'Дорама Аватар короля (2019) — все серии',
+    url: 'https://rutube.ru/plst/333333/',
+    platform: 'rutube',
+    channel: 'Плейлист Rutube · 40 сер.',
+    duration: '40 сер.',
+    episodesCount: 40,
+    hasEpisodes: true,
+    downloadableHint: 'extractor',
+  };
+  const vkUnlabeled2017: VideoSearchResult = {
+    id: 'vk_2017_unlabeled',
+    title: 'Аватар короля — 1 сезон, все серии (2017)',
+    url: 'https://vkvideo.ru/video-1_2017',
+    platform: 'vk',
+    channel: 'ВидеоКлуб',
+    duration: '4:40:00',
+    durationSeconds: 16800,
+    downloadableHint: 'extractor',
+  };
+  const vkDorama2019: VideoSearchResult = {
+    id: 'vk_dorama_2019',
+    title: 'Дорама АВАТАР КОРОЛЯ (2019) 1-20 СЕРИЯ',
+    url: 'https://vkvideo.ru/video-1_2019',
+    platform: 'vk',
+    channel: 'ДорамыHD',
+    duration: '14:20:00',
+    durationSeconds: 51600,
+    downloadableHint: 'extractor',
+  };
+
+  assert.equal(isFormatCompatibleWithContentType(animePlst, 'series'), false);
+  assert.equal(isFormatCompatibleWithContentType(animePlst2, 'series'), false);
+  assert.equal(isFormatCompatibleWithContentType(doramaPlst, 'series'), true);
+  assert.equal(isFormatCompatibleWithContentType(doramaPlst, 'anime'), false);
+  assert.equal(isFormatCompatibleWithContentType(animePlst, 'anime'), true);
+  assert.equal(hasContentTypeMismatchInResults([animePlst, vkDorama2019], 'series'), true);
+  assert.equal(hasContentTypeMismatchInResults([doramaPlst, vkDorama2019], 'series'), false);
+
+  const balanced = ensureBalancedMultiSourceResults({
+    kept: [animePlst, vkUnlabeled2017, vkDorama2019],
+    candidates: [animePlst, animePlst2, doramaPlst, vkUnlabeled2017, vkDorama2019],
+    query: 'Аватар короля дорама все серии',
+    canonicalTitle: 'Аватар короля',
+    originalTitle: "The King's Avatar",
+    contentType: 'series',
+    scope: 'priority',
+    releaseYear: '2019',
+  });
+
+  const ids = balanced.map((r) => r.id);
+  assert.ok(!ids.includes('rt_anime_41'), 'Anime playlist must NEVER appear in dorama results');
+  assert.ok(!ids.includes('rt_anime_all'), 'Anime playlist must NEVER be rescued into dorama results');
+  assert.equal(ids[0], 'rt_dorama_40', 'Dorama playlist must rank #1');
+  assert.equal(ids[1], 'vk_dorama_2019', 'Dorama 2019 VK must rank ahead of unlabeled 2017 upload');
+});
+
+test('hasJunkVideoInResults flags actor livestreams, event recordings, and OST compilations while allowing real episodes', () => {
+  const actorLive: VideoSearchResult = {
+    id: 'vk_xukai_live',
+    title: '[CC] 18.11.2026 Сюй Кай — Прямая трансляция: путешествие по карте дикой местности',
+    url: 'https://vkvideo.ru/video-1_101',
+    platform: 'vk',
+    channel: 'Сюй Кай • В его плену',
+    duration: '52:10',
+    durationSeconds: 3130,
+    downloadableHint: 'extractor',
+  };
+  const actorEvent: VideoSearchResult = {
+    id: 'vk_xukai_event',
+    title: 'Сюй Кай на мероприятии Hua Jian Song 21.11.27',
+    url: 'https://vkvideo.ru/video-1_102',
+    platform: 'vk',
+    channel: 'Азиатская мечта',
+    duration: '29:37',
+    durationSeconds: 1777,
+    downloadableHint: 'extractor',
+  };
+  const actorVideoFrom: VideoSearchResult = {
+    id: 'vk_xukai_from',
+    title: 'Видео от Сюй Кай • Xu Kai • 许凯 • RuAlaso',
+    url: 'https://vkvideo.ru/video-1_103',
+    platform: 'vk',
+    channel: 'Сюй Кай',
+    duration: '2:19:36',
+    durationSeconds: 8376,
+    downloadableHint: 'extractor',
+  };
+  const actorRecording: VideoSearchResult = {
+    id: 'vk_xukai_rec',
+    title: '[CC] 01.11.2026 Сюй Кай - Lee Cooper | Полная запись трансляции',
+    url: 'https://vkvideo.ru/video-1_104',
+    platform: 'vk',
+    channel: 'Сюй Кай',
+    duration: '59:55',
+    durationSeconds: 3595,
+    downloadableHint: 'extractor',
+  };
+  const realEpisode: VideoSearchResult = {
+    id: 'rt_ep1',
+    title: '🎬 Дорама "Киберкраш: Влюбиться в твою улыбку" / 1 серия',
+    url: 'https://rutube.ru/video/ebb9968415216b660c0867d147067eb1/',
+    platform: 'rutube',
+    channel: 'Мастер ремонта',
+    duration: '54:13',
+    durationSeconds: 3253,
+    downloadableHint: 'extractor',
+  };
+
+  assert.equal(hasJunkVideoInResults([actorLive], 'series'), true);
+  assert.equal(hasJunkVideoInResults([actorEvent], 'series'), true);
+  assert.equal(hasJunkVideoInResults([actorVideoFrom], 'series'), true);
+  assert.equal(hasJunkVideoInResults([actorRecording], 'series'), true);
+  assert.equal(hasJunkVideoInResults([realEpisode], 'series'), false);
+});
+
+test('searchVideosWithGigaChat in exact selectedTitle mode suppresses titleSuggestions, preserves originalTitle queries, and blocks actor livestream leakage', async () => {
+  const searchedQueries: string[] = [];
+  let chatCalls = 0;
+
+  const response = await searchVideosWithGigaChat('Влюбиться в твою улыбку дорама', 'priority', {
+    selectedTitle: {
+      title: 'Влюбиться в твою улыбку',
+      originalTitle: 'Falling Into Your Smile',
+      contentType: 'series',
+      year: '2021',
+      country: 'Китай',
+    },
+    deps: {
+      reconEntity: async () => ({
+        inferredTypeHint: 'series',
+        resolvedTitles: ['Киберкраш', 'Киберкраш: Влюбиться в твою улыбку'],
+        facts: [
+          {
+            source: 'ru.wikipedia.org',
+            title: 'Киберкраш — Википедия',
+            snippet: 'Китайская киберспортивная дорама 2021 года «Киберкраш: Влюбиться в твою улыбку» (Falling Into Your Smile).',
+          },
+        ],
+      }),
+      callChat: async () => {
+        chatCalls += 1;
+        if (chatCalls === 1) {
+          // Even if the LLM erroneously returns other titleSuggestions and actor names in didYouMean,
+          // exact selectedTitle mode MUST suppress them and keep tokenGroups strictly scoped!
+          return {
+            content: JSON.stringify({
+              contentType: 'series',
+              isBroadQuery: true,
+              canonicalTitle: 'Киберкраш: Влюбиться в твою улыбку',
+              originalTitle: 'Falling Into Your Smile',
+              releaseYear: '2021',
+              didYouMean: ['Сюй Кай', 'Лёгкая улыбка покоряет мир'],
+              titleSuggestions: [
+                {
+                  title: 'Лёгкая улыбка покоряет мир',
+                  contentType: 'series',
+                  description: 'Другая дорама про геймеров.',
+                  searchQuery: 'Лёгкая улыбка покоряет мир дорама',
+                },
+              ],
+              clarification: {
+                question: 'Какую дораму вы ищете?',
+                options: [{ label: 'Китай', answer: 'Китай' }],
+              },
+              searchQueries: ['Киберкраш: Влюбиться в твою улыбку'],
+            }),
+            model: 'GigaChat-3-Ultra',
+            promptTokens: 100,
+            outputTokens: 80,
+            totalTokens: 180,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Найдены серии дорамы «Киберкраш: Влюбиться в твою улыбку» (Falling Into Your Smile).',
+            keep: [
+              { id: 1, tag: 'Rutube · 1 серия' },
+              { id: 2, tag: 'Rutube · EP01' },
+            ],
+          }),
+          model: 'GigaChat-3-Ultra',
+          promptTokens: 120,
+          outputTokens: 40,
+          totalTokens: 160,
+        };
+      },
+      collectCandidates: async ({ query }) => {
+        searchedQueries.push(query);
+        if (/Falling Into Your Smile/i.test(query)) {
+          return {
+            candidates: [
+              {
+                id: 'rt_ep01_multisub',
+                title: 'MULTISUB【你微笑时很美 Falling Into Your Smile】EP01 | YOUKU',
+                url: 'https://rutube.ru/video/731bcc0d7c305861bb12fc511b78af82/',
+                platform: 'rutube',
+                channel: 'СмартХаб',
+                duration: '54:09',
+                durationSeconds: 3249,
+                downloadableHint: 'extractor',
+              },
+              {
+                id: 'rt_ost_junk',
+                title: 'Full OST к дораме Влюбиться в твою улыбку/Falling Into Your Smile Cdrama OST 2021',
+                url: 'https://rutube.ru/video/cdcc56bcfa509cad2196a29ed730c45b/',
+                platform: 'rutube',
+                channel: 'Music',
+                duration: '38:00',
+                durationSeconds: 2280,
+                downloadableHint: 'extractor',
+              },
+            ],
+            sourcesUsed: ['Rutube'],
+          };
+        }
+        return {
+          candidates: [
+            {
+              id: 'vk_xukai_live',
+              title: '[CC] 18.11.2026 Сюй Кай — Прямая трансляция: путешествие по карте дикой местности',
+              url: 'https://vkvideo.ru/video-1_201',
+              platform: 'vk',
+              channel: 'Сюй Кай',
+              duration: '52:10',
+              durationSeconds: 3130,
+              downloadableHint: 'extractor',
+            },
+            {
+              id: 'vk_xukai_other',
+              title: 'Сюй Кай интервью и фанвстреча в Пекине',
+              url: 'https://vkvideo.ru/video-1_202',
+              platform: 'vk',
+              channel: 'Asian Dream',
+              duration: '42:00',
+              durationSeconds: 2520,
+              downloadableHint: 'extractor',
+            },
+            {
+              id: 'rt_ru_ep1',
+              title: '🎬 Дорама "Киберкраш: Влюбиться в твою улыбку" / 1 серия',
+              url: 'https://rutube.ru/video/ebb9968415216b660c0867d147067eb1/',
+              platform: 'rutube',
+              channel: 'Мастер ремонта',
+              duration: '54:13',
+              durationSeconds: 3253,
+              downloadableHint: 'extractor',
+            },
+          ],
+          sourcesUsed: ['VK Видео', 'Rutube'],
+        };
+      },
+      discoverOpenWeb: async () => ({
+        candidates: [],
+        sourcesUsed: [],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+    },
+  });
+
+  // 1. Must NOT show similar title cards, "did you mean", or clarification again
+  assert.equal(response.titleSuggestions, undefined);
+  assert.equal(response.suggestedTitles, undefined);
+  assert.equal(response.clarification, undefined);
+  assert.equal(response.deepAnalysis?.isBroadQuery, false);
+
+  // 2. Must preserve originalTitle ("Falling Into Your Smile") in searchQueries despite colon title
+  assert.ok(
+    searchedQueries.some((q) => /Falling Into Your Smile/i.test(q)),
+    `Expected originalTitle in searchedQueries, got: ${JSON.stringify(searchedQueries)}`,
+  );
+
+  // 3. Zero actor livestreams or OST junk; real Russian + MULTISUB episodes kept with Russian #1
+  const ids = response.results.map((r) => r.id);
+  assert.ok(!ids.includes('vk_xukai_live'));
+  assert.ok(!ids.includes('vk_xukai_other'));
+  assert.ok(!ids.includes('rt_ost_junk'));
+  assert.equal(ids[0], 'rt_ru_ep1');
+  assert.ok(ids.includes('rt_ep01_multisub'));
+});
+
+test('hasJunkVideoInResults and ensureBalancedMultiSourceResults block VK Play / Twitch watch-along streamers', () => {
+  const candidates: VideoSearchResult[] = [
+    {
+      id: 'vk_papaya',
+      title: 'соло левелинг',
+      url: 'https://vkvideo.ru/video-1_501',
+      platform: 'vk',
+      channel: 'papaya_vkplay',
+      duration: '6:09:55',
+      durationSeconds: 22195,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_seva',
+      title: 'смотрим соло левелинг 2',
+      url: 'https://vkvideo.ru/video-1_502',
+      platform: 'vk',
+      channel: 'Стримерша Сева',
+      duration: '5:55:47',
+      durationSeconds: 21347,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'vk_knit',
+      title: 'Вяжу И Смотрю Соло Левелинг - Поднятие уровня в одиночку',
+      url: 'https://vkvideo.ru/video-1_503',
+      platform: 'vk',
+      channel: 'Вяжу И Смотрю всякое',
+      duration: '1:27:26',
+      durationSeconds: 5246,
+      downloadableHint: 'extractor',
+    },
+    {
+      id: 'anime365_solo2',
+      title: 'Поднятие уровня в одиночку 2 сезон',
+      url: 'https://smotret-anime.com/catalog/solo-leveling-2-40123',
+      platform: 'anime365',
+      channel: 'Anime365 · TV · 2025 · 13 сер.',
+      duration: '13 сер.',
+      episodesCount: 13,
+      hasEpisodes: true,
+      downloadableHint: 'extractor',
+    },
+  ];
+
+  assert.equal(hasJunkVideoInResults([candidates[0]], 'anime'), true);
+  assert.equal(hasJunkVideoInResults([candidates[1]], 'anime'), true);
+  assert.equal(hasJunkVideoInResults([candidates[2]], 'anime'), true);
+  assert.equal(hasJunkVideoInResults([candidates[3]], 'anime'), false);
+
+  const balanced = ensureBalancedMultiSourceResults({
+    kept: candidates,
+    candidates,
+    query: 'Соло левелинг 2 сезон',
+    canonicalTitle: 'Поднятие уровня в одиночку 2 сезон',
+    originalTitle: 'Solo Leveling Season 2',
+    contentType: 'anime',
+    scope: 'priority',
+  });
+
+  const ids = balanced.map((r) => r.id);
+  assert.deepEqual(ids, ['anime365_solo2']);
+});
+
+test('searchVideosWithGigaChatFast uses GigaChat-2 Lite directly without suggestions, clarification, or release links', async () => {
+  const usedModels: string[] = [];
+  const searchedQueries: string[] = [];
+
+  const response = await searchVideosWithGigaChatFast('Соло левелинг 2 сезон', 'priority', {
+    deps: {
+      callChat: async ({ model }) => {
+        usedModels.push(model ?? 'default');
+        return {
+          content: JSON.stringify({
+            contentType: 'anime',
+            canonicalTitle: 'Поднятие уровня в одиночку 2 сезон',
+            originalTitle: 'Solo Leveling Season 2',
+            searchQueries: ['Поднятие уровня в одиночку 2 сезон', 'Solo Leveling Season 2'],
+          }),
+          model: 'GigaChat-2',
+          promptTokens: 85,
+          outputTokens: 32,
+          totalTokens: 117,
+        };
+      },
+      collectCandidates: async ({ query }) => {
+        searchedQueries.push(query);
+        return {
+          candidates: [
+            {
+              id: 'vk_streamer_bad',
+              title: 'смотрим соло левелинг 2',
+              url: 'https://vkvideo.ru/video-1_601',
+              platform: 'vk',
+              channel: 'Стримерша Сева',
+              duration: '5:55:47',
+              durationSeconds: 21347,
+              downloadableHint: 'extractor',
+            },
+            {
+              id: 'anime365_solo2',
+              title: 'Поднятие уровня в одиночку 2 сезон',
+              url: 'https://smotret-anime.com/catalog/solo-leveling-2-40123',
+              platform: 'anime365',
+              channel: 'Anime365 · TV · 2025 · 13 сер.',
+              duration: '13 сер.',
+              episodesCount: 13,
+              hasEpisodes: true,
+              downloadableHint: 'extractor',
+            },
+          ],
+          sourcesUsed: ['Anime365', 'VK Видео'],
+        };
+      },
+    },
+  });
+
+  assert.deepEqual(usedModels, ['GigaChat-2']);
+  assert.equal(response.economyMode, 'gigachat_fast');
+  assert.equal(response.titleSuggestions, undefined);
+  assert.equal(response.clarification, undefined);
+  assert.equal(response.deepAnalysis?.releaseStatus, undefined);
+  assert.equal(response.deepAnalysis?.referenceLinks, undefined);
+  assert.equal(response.results.length, 1);
+  assert.equal(response.results[0].id, 'anime365_solo2');
+  assert.ok(searchedQueries.length >= 1);
+});
+
+test('searchVideosWithGigaChat enforces anime recon safeguard, reconciles ongoing Anime365 aired counts, and exposes verified referenceLinks', async () => {
+  let chatCalls = 0;
+
+  const response = await searchVideosWithGigaChat('Монолог фармацевта 3 сезон', 'priority', {
+    deps: {
+      reconEntity: async () => ({
+        inferredTypeHint: 'anime',
+        resolvedTitles: ['Монолог фармацевта 3 сезон'],
+        releaseHint: {
+          status: 'ongoing',
+          note: 'Выходит сейчас (онгоинг): вышло 9 из 12 серий (Shikimori).',
+          episodesAired: 9,
+          episodesTotal: 12,
+        },
+        referenceLinks: [
+          {
+            title: 'Монолог фармацевта 3 — Shikimori',
+            url: 'https://shikimori.one/animes/60000-kusuriya-3',
+            source: 'Shikimori',
+          },
+          {
+            title: 'Монолог фармацевта — Википедия',
+            url: 'https://ru.wikipedia.org/wiki/Монолог_фармацевта',
+            source: 'Википедия',
+          },
+        ],
+        facts: [
+          {
+            source: 'shikimori.one',
+            title: 'Монолог фармацевта 3 (Shikimori · онгоинг · 9 из 12 сер.)',
+            snippet: 'Выходит сейчас, вышло 9 из 12 серий.',
+            url: 'https://shikimori.one/animes/60000-kusuriya-3',
+          },
+        ],
+      }),
+      callChat: async () => {
+        chatCalls += 1;
+        if (chatCalls === 1) {
+          // Simulate LLM misclassifying anime as 'series' — recon safeguard must fix it back to 'anime'
+          return {
+            content: JSON.stringify({
+              contentType: 'series',
+              isBroadQuery: false,
+              canonicalTitle: 'Монолог фармацевта 3 сезон',
+              originalTitle: 'Kusuriya no Hitorigoto Season 3',
+              releaseYear: '2026',
+              releaseStatus: 'ongoing',
+              releaseStatusNote: 'Сезон ещё выходит: доступно 9 из 12 серий.',
+              searchQueries: ['Монолог фармацевта 3 сезон'],
+            }),
+            model: 'GigaChat-2-Max',
+            promptTokens: 120,
+            outputTokens: 60,
+            totalTokens: 180,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Найден 3 сезон аниме «Монолог фармацевта» — сейчас в онгоинге (9 из 12 серий).',
+            keep: [{ id: 1, tag: 'Anime365 · 9 из 12 сер.' }],
+          }),
+          model: 'GigaChat-2-Max',
+          promptTokens: 140,
+          outputTokens: 40,
+          totalTokens: 180,
+        };
+      },
+      collectCandidates: async ({ mediaType }) => {
+        assert.equal(mediaType, 'anime');
+        return {
+          candidates: [
+            {
+              id: 'a365_mono3',
+              title: 'Монолог фармацевта 3 сезон',
+              url: 'https://smotret-anime.com/catalog/kusuriya-3-39868',
+              platform: 'anime365',
+              channel: 'Anime365 · TV · 2026 · 9 из 12 сер. · онгоинг',
+              duration: '9 из 12 сер.',
+              episodesCount: 9,
+              episodesAired: 9,
+              episodesTotal: 12,
+              releaseStatus: 'ongoing',
+              hasEpisodes: true,
+              downloadableHint: 'extractor',
+            },
+          ],
+          sourcesUsed: ['Anime365'],
+        };
+      },
+      discoverOpenWeb: async () => ({
+        candidates: [],
+        sourcesUsed: [],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+    },
+  });
+
+  assert.equal(response.deepAnalysis?.contentType, 'anime');
+  assert.equal(response.deepAnalysis?.releaseStatus, 'ongoing');
+  assert.match(response.deepAnalysis?.releaseStatusNote ?? '', /9 из 12/);
+  assert.equal(response.deepAnalysis?.referenceLinks?.length, 2);
+  assert.equal(response.deepAnalysis?.referenceLinks?.[0].source, 'Shikimori');
+  assert.equal(response.results[0].episodesAired, 9);
+  assert.equal(response.results[0].episodesTotal, 12);
+});
+
+test('isCandidateSuitableForSuggestionFrame rejects Euronews interviews, magic videos, short TikTok clips, and VK streamers', () => {
+  const base = {
+    platform: 'rutube' as const,
+    thumbnail: 'https://pic.rutubelist.ru/video/abc.jpg',
+  };
+
+  assert.equal(
+    isCandidateSuitableForSuggestionFrame(
+      { title: 'Нет игры — нет жизни', originalTitle: 'No Game No Life', contentType: 'anime' },
+      {
+        ...base,
+        title: 'Нет игры — нет жизни: интервью на Euronews',
+        channel: 'euronews (на русском)',
+        durationSeconds: 720,
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    isCandidateSuitableForSuggestionFrame(
+      { title: 'Лунный свет', contentType: 'series' },
+      {
+        ...base,
+        title: 'Лунный свет — астральная магия и эзотерика',
+        channel: 'Астрал ТВ',
+        durationSeconds: 2100,
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    isCandidateSuitableForSuggestionFrame(
+      { title: 'Лунный свет', contentType: 'series' },
+      {
+        ...base,
+        title: 'Лунный свет дорама момент из тикток',
+        channel: 'DoramClips',
+        durationSeconds: 120,
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    isCandidateSuitableForSuggestionFrame(
+      { title: 'Поднятие уровня в одиночку', originalTitle: 'Solo Leveling', contentType: 'anime' },
+      {
+        ...base,
+        platform: 'vk',
+        title: 'соло левелинг',
+        channel: 'papaya_vkplay',
+        durationSeconds: 22195,
+      },
+    ),
+    false,
+  );
+  assert.equal(
+    isCandidateSuitableForSuggestionFrame(
+      { title: 'Аватар короля', originalTitle: 'The King’s Avatar', contentType: 'series' },
+      {
+        ...base,
+        title: 'Аватар короля 1 сезон 1 серия (дорама)',
+        channel: 'Дорама ТВ',
+        durationSeconds: 2655,
+      },
+    ),
+    true,
+  );
+});
+
+test('extractRequestedPart and matchesRequestedSeason reject Часть 2 when user picked Часть 1 while accepting bare Season 3', () => {
+  assert.equal(extractRequestedPart('Монолог фармацевта 3 сезон. Часть 1'), 1);
+  assert.equal(extractRequestedPart('Монолог фармацевта 3 | Часть 2'), 2);
+  assert.equal(extractRequestedPart('Kusuriya no Hitorigoto Season 3 Part 2'), 2);
+  assert.equal(extractRequestedPart('Монолог фармацевта 3'), null);
+
+  assert.equal(
+    matchesRequestedSeason('Монолог фармацевта 3 | Часть 2', 3, 'anime', {
+      query: 'Монолог фармацевта 3 сезон. Часть 1',
+      hasEpisodes: true,
+      episodesCount: 12,
+    }),
+    false,
+  );
+  assert.equal(
+    matchesRequestedSeason('Монолог фармацевта 3', 3, 'anime', {
+      query: 'Монолог фармацевта 3 сезон. Часть 1',
+      hasEpisodes: true,
+      episodesCount: 9,
+    }),
+    true,
+  );
+});
+
+test('isDialogueTitleSelection locks concrete title picks in dialogue while allowing questions and genre refinements', () => {
+  assert.equal(
+    isDialogueTitleSelection(
+      'Монолог фармацевта 3 сезон. Часть 1',
+      ['Монолог фармацевта', 'Монолог фармацевта 2 сезон', 'Монолог фармацевта 3 сезон. Часть 1'],
+      'Что именно вы хотите посмотреть сейчас?',
+    ),
+    true,
+  );
+  assert.equal(
+    isDialogueTitleSelection(
+      'а что уже вышло?',
+      ['Монолог фармацевта 3 сезон. Часть 1'],
+      'Что именно вы хотите посмотреть сейчас?',
+    ),
+    false,
+  );
+  assert.equal(
+    isDialogueTitleSelection(
+      'Китайские дорамы про киберспорт с романтикой',
+      ['Влюбиться в твою улыбку', 'Аватар короля'],
+      'Какой жанр ближе?',
+    ),
+    false,
+  );
+});
+
+test('isRealMediaImageUrl blocks Shikimori 404 missing_original placeholder sketches', () => {
+  assert.equal(isRealMediaImageUrl('https://shikimori.one/assets/globals/missing_original.jpg'), false);
+  assert.equal(isRealMediaImageUrl('https://shikimori.one/assets/globals/missing_preview.jpg'), false);
+  assert.equal(isRealMediaImageUrl('https://shikimori.one/uploads/poster/animes/54492/main.jpeg'), true);
+});
+
+test('parseGigaChatFilterVerdict strips hallucinated platform and wrong episode-count aiTags', () => {
+  const candidates: VideoSearchResult[] = [
+    {
+      id: 'rt_plst_5',
+      title: 'Монолог фармацевта 3 сезон — смотреть онлайн все серии',
+      url: 'https://rutube.ru/plst/12345/',
+      platform: 'rutube',
+      channel: 'Плейлист Rutube · 5 сер.',
+      duration: '5 сер.',
+      episodesCount: 5,
+      hasEpisodes: true,
+      downloadableHint: 'extractor',
+    },
+  ];
+  const verdict = parseGigaChatFilterVerdict(
+    JSON.stringify({
+      summary: 'Подобран плейлист.',
+      keep: [{ id: 1, tag: 'ПЛЕЙЛИСТ 9 сер. · YummyAnime' }],
+    }),
+    candidates,
+  );
+  assert.equal(verdict.kept.length, 1);
+  assert.equal(verdict.kept[0].aiTag, undefined);
+});
+
+test('stripSeasonAndFormatQualifiers prevents redundant didYouMean for exact title with season while preserving real typo fixes', () => {
+  assert.equal(
+    stripSeasonAndFormatQualifiers('Монолог фармацевта 1 сезон'),
+    stripSeasonAndFormatQualifiers('Монолог фармацевта'),
+  );
+  assert.equal(
+    stripSeasonAndFormatQualifiers('Соло левелинг 2 сезон аниме'),
+    stripSeasonAndFormatQualifiers('Соло левелинг'),
+  );
+  assert.notEqual(
+    stripSeasonAndFormatQualifiers('монолог формацевта 1 сезон'),
+    stripSeasonAndFormatQualifiers('Монолог фармацевта'),
+  );
+
+  // User already wrote exact title + "1 сезон" -> didYouMean must NOT suggest "Монолог фармацевта"
+  const exactWithSeason = parseGigaChatIntent(
+    JSON.stringify({
+      contentType: 'anime',
+      isBroadQuery: false,
+      canonicalTitle: 'Монолог фармацевта',
+      didYouMean: ['Монолог фармацевта'],
+      searchQueries: ['Монолог фармацевта 1 сезон'],
+    }),
+    'Монолог фармацевта 1 сезон',
+    'priority',
+  );
+  assert.deepEqual(exactWithSeason.didYouMean, []);
+
+  // User made a real typo ("формацевта") -> didYouMean MUST suggest "Монолог фармацевта"
+  const typoWithSeason = parseGigaChatIntent(
+    JSON.stringify({
+      contentType: 'anime',
+      isBroadQuery: false,
+      canonicalTitle: 'Монолог фармацевта',
+      didYouMean: ['Монолог фармацевта'],
+      searchQueries: ['Монолог фармацевта 1 сезон'],
+    }),
+    'монолог формацевта 1 сезон',
+    'priority',
+  );
+  assert.ok(typoWithSeason.didYouMean.includes('Монолог фармацевта'));
+});
+
+test('isRutubePaywallChannel and hasJunkVideoInResults block Rutube subscription partner channels (START, PREMIER, etc.)', () => {
+  assert.equal(isRutubePaywallChannel('START'), true);
+  assert.equal(isRutubePaywallChannel('PREMIER'), true);
+  assert.equal(isRutubePaywallChannel('Иви'), true);
+  assert.equal(isRutubePaywallChannel('viju'), true);
+  assert.equal(isRutubePaywallChannel('Wink'), true);
+  assert.equal(isRutubePaywallChannel('Мастер ремонта'), false);
+  assert.equal(isRutubePaywallChannel('Плейлист Rutube · 31 сер.'), false);
+
+  const paywallItem: VideoSearchResult = {
+    id: 'rt_start_ep24',
+    title: 'Киберкраш: Влюбиться в твою улыбку, 1 сезон, 24 серия',
+    url: 'https://rutube.ru/video/099fe6c5fb867d5c0bbb5f9f697821e4/',
+    platform: 'rutube',
+    channel: 'START',
+    duration: '47:03',
+    durationSeconds: 2823,
+    downloadableHint: 'extractor',
+  };
+  assert.equal(hasJunkVideoInResults([paywallItem], 'series'), true);
+
+  const freeItem: VideoSearchResult = {
+    ...paywallItem,
+    id: 'rt_free_ep1',
+    channel: 'Мастер ремонта',
+  };
+  assert.equal(hasJunkVideoInResults([freeItem], 'series'), false);
 });

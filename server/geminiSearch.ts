@@ -1,9 +1,11 @@
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import type {
   EconomyMode,
+  SearchClarificationTurn,
   SearchProgressEvent,
   SearchResponse,
   SearchScope,
+  SelectedTitlePick,
   VideoSearchResult,
 } from '../src/shared/types.ts';
 import {
@@ -23,11 +25,18 @@ import {
   recordSearchUsage,
   setCachedSearch,
 } from './storage.ts';
-import { runDirectMultiSearch } from './directSearch.ts';
+import { isRutubePaywallChannel, runDirectMultiSearch } from './directSearch.ts';
 import { isFreeFormDescriptiveQuery } from '../src/shared/searchRelevance.ts';
+import { isBroadOrAmbiguousQuery } from '../src/shared/searchDiscovery.ts';
 import {
+  filterPlayableRutubeResults,
+  hasContentTypeMismatchInResults,
+  hasJunkVideoInResults,
+  isFranchiseHijackOfQuery,
   isGigaChatConfigured,
+  isPlayableInApp,
   searchVideosWithGigaChat,
+  searchVideosWithGigaChatFast,
   suggestTitlesWithGigaChat,
 } from './gigachatSearch.ts';
 import {
@@ -181,6 +190,8 @@ export interface SearchVideosInput {
   forceRefresh?: boolean;
   depth?: number;
   excludeUrls?: string[];
+  clarifications?: SearchClarificationTurn[];
+  selectedTitle?: SelectedTitlePick;
   onProgress?: (event: SearchProgressEvent) => void;
 }
 
@@ -236,7 +247,10 @@ export async function searchVideosWithAI(
   const excludeSet = new Set(
     excludeUrls.map((u) => u.trim().toLowerCase().replace(/\/+$/, '')),
   );
-  const skipCache = Boolean(input.forceRefresh || depth > 1 || excludeSet.size > 0);
+  const hasClarifications = Boolean(input.clarifications && input.clarifications.length > 0);
+  const skipCache = Boolean(
+    input.forceRefresh || depth > 1 || excludeSet.size > 0 || hasClarifications,
+  );
 
   if (!cleanQuery) {
     throw new Error('Введите поисковый запрос');
@@ -249,31 +263,40 @@ export async function searchVideosWithAI(
     const cacheKey = buildSearchCacheKey(cleanQuery, input.scope, 'direct');
     if (!skipCache) {
       const cached = await getCachedSearch(cacheKey);
-      if (cached) {
-        emit({
-          stage: 'cache',
-          step: 1,
-          totalSteps: 1,
-          title: 'Загружаем сохранённый результат из кэша (0 токенов)',
-        });
-        await recordSearchUsage({
-          query: cleanQuery,
-          scope: input.scope,
-          model: 'direct-multi-search',
-          promptTokens: 0,
-          outputTokens: 0,
-          totalTokens: 0,
-          cached: true,
-          estimatedTokensSaved: AVG_TOKENS_WITHOUT_OPTIMIZATION,
-          resultCount: cached.results.length,
-        });
-        return {
-          ...cached,
-          usage: {
-            ...cached.usage,
+      const hasBrokenCachedItems = cached?.results.some((r) => !isPlayableInApp(r)) ?? false;
+      const hasPaywallRutubeCached =
+        cached?.results.some(
+          (r) => r.platform === 'rutube' && isRutubePaywallChannel(r.channel),
+        ) ?? false;
+      if (cached && !hasBrokenCachedItems && !hasPaywallRutubeCached) {
+        const filteredCachedResults = await filterPlayableRutubeResults(cached.results);
+        if (filteredCachedResults.length > 0 || cached.results.length === 0) {
+          emit({
+            stage: 'cache',
+            step: 1,
+            totalSteps: 1,
+            title: 'Загружаем сохранённый результат из кэша (0 токенов)',
+          });
+          await recordSearchUsage({
+            query: cleanQuery,
+            scope: input.scope,
+            model: 'direct-multi-search',
+            promptTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
             cached: true,
-          },
-        };
+            estimatedTokensSaved: AVG_TOKENS_WITHOUT_OPTIMIZATION,
+            resultCount: filteredCachedResults.length,
+          });
+          return {
+            ...cached,
+            results: filteredCachedResults,
+            usage: {
+              ...cached.usage,
+              cached: true,
+            },
+          };
+        }
       }
     }
 
@@ -455,57 +478,196 @@ export async function searchVideosWithAI(
     return directPayload;
   }
 
-  // GigaChat Deep Search mode (or automatic route when Gemini isn't configured but GigaChat is)
-  const useGigaChat =
-    input.economyMode === 'gigachat' || (!isGeminiConfigured() && isGigaChatConfigured());
-
-  if (useGigaChat) {
-    const gigaCacheKey = buildSearchCacheKey(cleanQuery, input.scope, 'gigachat');
+  // GigaChat Fast mode (GigaChat-2 Lite — fast clean search without recon, frames, or dialogue)
+  if (input.economyMode === 'gigachat_fast') {
+    const fastCacheKey = buildSearchCacheKey(cleanQuery, input.scope, 'gigachat_fast');
     if (!skipCache) {
-      const cached = await getCachedSearch(gigaCacheKey);
-      // Only reuse cached GigaChat entries that were produced by Deep Search (with deepAnalysis)
-      if (cached && cached.deepAnalysis) {
-        emit({
-          stage: 'cache',
-          step: 4,
-          totalSteps: 4,
-          title: 'Найден готовый результат глубокого поиска в кэше',
-          detail: 'Открываем мгновенно без повторного расхода токенов GigaChat.',
-          mediaType: cached.deepAnalysis.contentType,
-          mediaTypeLabel: cached.deepAnalysis.contentTypeLabel,
-        });
-        const saved = Math.max(cached.usage.totalTokens, 450);
-        await recordSearchUsage({
-          query: cleanQuery,
-          scope: input.scope,
-          model: cached.usage.model || 'GigaChat',
-          promptTokens: 0,
-          outputTokens: 0,
-          totalTokens: 0,
-          cached: true,
-          estimatedTokensSaved: saved,
-          resultCount: cached.results.length,
-        });
-        return {
-          ...cached,
-          usage: {
-            ...cached.usage,
+      const cached = await getCachedSearch(fastCacheKey);
+      const hasBrokenCachedItems = cached?.results.some((r) => !isPlayableInApp(r)) ?? false;
+      const hasFormatMismatchCache = Boolean(
+        cached?.deepAnalysis &&
+          hasContentTypeMismatchInResults(cached.results, cached.deepAnalysis.contentType),
+      );
+      const hasJunkCache = Boolean(
+        cached?.deepAnalysis &&
+          hasJunkVideoInResults(cached.results, cached.deepAnalysis.contentType),
+      );
+      if (cached && !hasBrokenCachedItems && !hasFormatMismatchCache && !hasJunkCache) {
+        const filteredCachedResults = await filterPlayableRutubeResults(cached.results);
+        if (filteredCachedResults.length > 0 || cached.results.length === 0) {
+          emit({
+            stage: 'cache',
+            step: 2,
+            totalSteps: 2,
+            title: 'Загружаем быстрый результат из кэша (0 токенов)',
+          });
+          const saved = Math.max(cached.usage.totalTokens, 350);
+          await recordSearchUsage({
+            query: cleanQuery,
+            scope: input.scope,
+            model: cached.usage.model || 'GigaChat-2',
             promptTokens: 0,
             outputTokens: 0,
             totalTokens: 0,
             cached: true,
             estimatedTokensSaved: saved,
-          },
-        };
+            resultCount: filteredCachedResults.length,
+          });
+          return {
+            ...cached,
+            results: filteredCachedResults,
+            usage: {
+              ...cached.usage,
+              promptTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              cached: true,
+              estimatedTokensSaved: saved,
+            },
+          };
+        }
+      }
+    }
+
+    const fastPayload = await searchVideosWithGigaChatFast(cleanQuery, input.scope, {
+      depth,
+      excludeUrls,
+      onProgress: emit,
+    });
+
+    if (fastPayload.results.length > 0 && !skipCache) {
+      await setCachedSearch(fastCacheKey, fastPayload);
+    }
+
+    await recordSearchUsage({
+      query: cleanQuery,
+      scope: input.scope,
+      model: fastPayload.usage.model,
+      promptTokens: fastPayload.usage.promptTokens,
+      outputTokens: fastPayload.usage.outputTokens,
+      totalTokens: fastPayload.usage.totalTokens,
+      cached: false,
+      estimatedTokensSaved: fastPayload.usage.estimatedTokensSaved,
+      resultCount: fastPayload.results.length,
+    });
+
+    return fastPayload;
+  }
+
+  // GigaChat Deep Search mode (or automatic route when clarifications are provided or Gemini isn't configured)
+  const useGigaChat =
+    input.economyMode === 'gigachat' ||
+    (hasClarifications && isGigaChatConfigured()) ||
+    (!isGeminiConfigured() && isGigaChatConfigured());
+
+  if (useGigaChat) {
+    const isExactPick = Boolean(input.selectedTitle?.title?.trim());
+    const cacheQueryBasis = isExactPick
+      ? `${cleanQuery}|exact:${input.selectedTitle!.title.trim()}|${input.selectedTitle!.contentType || ''}`
+      : cleanQuery;
+    const gigaCacheKey = buildSearchCacheKey(cacheQueryBasis, input.scope, 'gigachat');
+    if (!skipCache) {
+      const cached = await getCachedSearch(gigaCacheKey);
+      const isStaleDiscoveryCache =
+        !isExactPick &&
+        isBroadOrAmbiguousQuery(cleanQuery) &&
+        (!cached?.titleSuggestions || cached.titleSuggestions.length === 0);
+      const hasUnexpectedSuggestionsOnExactPick = Boolean(
+        isExactPick && cached?.titleSuggestions && cached.titleSuggestions.length > 0,
+      );
+      const hasBrokenCachedItems = cached?.results.some((r) => !isPlayableInApp(r)) ?? false;
+      const hasHijackedCachedTitle = Boolean(
+        cached?.deepAnalysis?.canonicalTitle &&
+          !cached.deepAnalysis.isBroadQuery &&
+          !isFreeFormDescriptiveQuery(cleanQuery) &&
+          isFranchiseHijackOfQuery(cleanQuery, cached.deepAnalysis.canonicalTitle),
+      );
+      const isLegacyLiteCache = /^gigachat-2(?::|$)/i.test((cached?.usage?.model || '').trim());
+      const hasFormatMismatchCache = Boolean(
+        cached?.deepAnalysis &&
+          hasContentTypeMismatchInResults(cached.results, cached.deepAnalysis.contentType),
+      );
+      const hasJunkCache = Boolean(
+        cached?.deepAnalysis &&
+          hasJunkVideoInResults(cached.results, cached.deepAnalysis.contentType),
+      );
+      const hasStaleAnimeCatalogCache = Boolean(
+        cached?.results.some(
+          (r) =>
+            ((r.platform === 'anime365' || r.platform === 'anime') && !r.releaseStatus) ||
+            (r.platform === 'rutube' &&
+              /^(?:start|premier|viju|иви|ivi|amediateka|амедиатека|wink|kion|more\.?tv|okko|кинопоиск)$/i.test(
+                (r.channel || '').trim(),
+              )),
+        ) ||
+          cached?.titleSuggestions?.some((s) =>
+            [s.posterUrl, ...(s.frames ?? [])].some((u) => Boolean(u && /\/missing_|\/assets\/globals\/missing/i.test(u))),
+          ),
+      );
+      // Only reuse cached GigaChat entries that were produced by Deep Search (with deepAnalysis),
+      // contain exclusively playable in-app URLs, did not hijack the query into another franchise,
+      // match their declared format (no anime inside dorama/series), have zero actor-livestream/junk items,
+      // were not generated by legacy GigaChat-2 Lite, respect exact-pick suggestion suppression,
+      // include accurate ongoing Anime365/YummyAnime metadata without 404 placeholders, and include visual titleSuggestions for broad queries.
+      if (
+        cached &&
+        cached.deepAnalysis &&
+        !isStaleDiscoveryCache &&
+        !hasUnexpectedSuggestionsOnExactPick &&
+        !hasBrokenCachedItems &&
+        !hasHijackedCachedTitle &&
+        !isLegacyLiteCache &&
+        !hasFormatMismatchCache &&
+        !hasJunkCache &&
+        !hasStaleAnimeCatalogCache
+      ) {
+        const filteredCachedResults = await filterPlayableRutubeResults(cached.results);
+        if (filteredCachedResults.length > 0 || cached.results.length === 0) {
+          emit({
+            stage: 'cache',
+            step: 4,
+            totalSteps: 4,
+            title: 'Найден готовый результат глубокого поиска в кэше',
+            detail: 'Открываем мгновенно без повторного расхода токенов GigaChat.',
+            mediaType: cached.deepAnalysis.contentType,
+            mediaTypeLabel: cached.deepAnalysis.contentTypeLabel,
+          });
+          const saved = Math.max(cached.usage.totalTokens, 450);
+          await recordSearchUsage({
+            query: cleanQuery,
+            scope: input.scope,
+            model: cached.usage.model || 'GigaChat',
+            promptTokens: 0,
+            outputTokens: 0,
+            totalTokens: 0,
+            cached: true,
+            estimatedTokensSaved: saved,
+            resultCount: filteredCachedResults.length,
+          });
+          return {
+            ...cached,
+            results: filteredCachedResults,
+            usage: {
+              ...cached.usage,
+              promptTokens: 0,
+              outputTokens: 0,
+              totalTokens: 0,
+              cached: true,
+              estimatedTokensSaved: saved,
+            },
+          };
+        }
       }
     }
 
     const gigaPayload = await searchVideosWithGigaChat(cleanQuery, input.scope, {
       depth,
       excludeUrls,
+      clarifications: input.clarifications,
+      selectedTitle: input.selectedTitle,
       onProgress: emit,
     });
-    if (gigaPayload.results.length > 0 && !skipCache) {
+    if ((gigaPayload.results.length > 0 || (gigaPayload.titleSuggestions?.length ?? 0) > 0) && !skipCache) {
       await setCachedSearch(gigaCacheKey, gigaPayload);
     }
     await recordSearchUsage({

@@ -7,6 +7,7 @@ export interface ParsedStreamVariant {
   bandwidth?: number;
   kind: 'mp4' | 'hls';
   streamUrl: string;
+  fallbackStreamUrls?: string[];
 }
 
 /**
@@ -44,7 +45,7 @@ export function canonicalResolutionHeight(height?: number): number {
 
 /**
  * Parses an HLS master manifest (#EXT-X-STREAM-INF) into deduplicated quality variants
- * sorted from highest resolution/bandwidth to lowest.
+ * sorted from highest resolution/bandwidth to lowest, preserving backup CDN mirrors per height.
  */
 export function parseHlsMasterVariants(
   manifestText: string,
@@ -100,13 +101,23 @@ export function parseHlsMasterVariants(
 
   if (raw.length === 0) return [];
 
-  // Deduplicate by canonical height, keeping the highest-bandwidth stream per resolution
-  const byBucket = new Map<number, { height: number; bandwidth: number; url: string }>();
+  // Deduplicate by canonical height, keeping the highest-bandwidth stream AND backup CDN mirrors per resolution
+  const byBucket = new Map<
+    number,
+    { height: number; bandwidth: number; url: string; mirrors: string[] }
+  >();
   for (const entry of raw) {
     const bucket = entry.height;
     const existing = byBucket.get(bucket);
-    if (!existing || entry.bandwidth > existing.bandwidth) {
-      byBucket.set(bucket, entry);
+    if (!existing) {
+      byBucket.set(bucket, { ...entry, mirrors: [] });
+    } else if (entry.bandwidth > existing.bandwidth) {
+      const mirrors = [existing.url, ...existing.mirrors].filter((u) => u !== entry.url);
+      byBucket.set(bucket, { ...entry, mirrors: Array.from(new Set(mirrors)).slice(0, 3) });
+    } else if (entry.url !== existing.url && !existing.mirrors.includes(entry.url)) {
+      if (existing.mirrors.length < 3) {
+        existing.mirrors.push(entry.url);
+      }
     }
   }
 
@@ -121,6 +132,7 @@ export function parseHlsMasterVariants(
         bandwidth: entry.bandwidth > 0 ? entry.bandwidth : undefined,
         kind: 'hls' as const,
         streamUrl: entry.url,
+        fallbackStreamUrls: entry.mirrors.length > 0 ? entry.mirrors : undefined,
       };
     });
 }

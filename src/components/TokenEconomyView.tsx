@@ -124,37 +124,13 @@ export function TokenEconomyView({
       {/* Mode configuration & architecture explanation */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 lg:col-span-5 dark:border-slate-800 dark:bg-[#111827]">
-          <h2 className="text-base font-bold text-slate-950 dark:text-white">Режим расхода токенов</h2>
+          <h2 className="text-base font-bold text-slate-950 dark:text-white">Режим поиска</h2>
           <p className="text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            Выберите баланс между прямым поиском за 0 токенов и поиском через нейросеть с
-            приоритетом VK Видео, Rutube, AniLibria и AnimeGO.
+            Используйте глубокий поиск через GigaChat (по умолчанию), быстрый режим на GigaChat-2
+            Lite или прямой поиск по площадкам за 0 токенов.
           </p>
 
           <div className="space-y-2.5 pt-1">
-            <button
-              type="button"
-              onClick={() => onEconomyModeChange('direct')}
-              aria-pressed={economyMode === 'direct'}
-              className={`flex w-full flex-col gap-1.5 rounded-xl border p-4 text-left transition-colors ${
-                economyMode === 'direct'
-                  ? 'border-emerald-600 bg-emerald-50/40 dark:border-emerald-500/80 dark:bg-emerald-950/35'
-                  : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0F172A] dark:hover:bg-slate-800/60'
-              }`}
-            >
-              <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                <span className="text-sm font-bold text-slate-950 dark:text-white">
-                  Прямой поиск по площадкам
-                </span>
-                <span className="font-mono text-xs font-medium text-emerald-700 dark:text-emerald-400">
-                  0 токенов
-                </span>
-              </div>
-              <span className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Одновременный запрос напрямую к VK Видео, Rutube, AnimeVost, AniLibria,
-                YummyAnime, Dailymotion и Archive.org без расхода квоты нейросети.
-              </span>
-            </button>
-
             <button
               type="button"
               onClick={() => onEconomyModeChange('gigachat')}
@@ -182,52 +158,57 @@ export function TokenEconomyView({
                 </span>
               </div>
               <span className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Режим максимального качества: GigaChat определяет тип контента (фильм, аниме,
-                мультфильм или обычное видео), предлагает правильное написание названия, собирает
-                кандидатов с 11 площадок и вручную отсеивает трейлеры, обзоры и лишний шум.
+                Режим по умолчанию: проверяет статус выхода с ссылками на источники, подбирает
+                варианты с описаниями и кадрами, ведёт диалог с уточнениями и тщательно отсеивает
+                стримы и шум.
               </span>
             </button>
 
             <button
               type="button"
-              onClick={() => onEconomyModeChange('ultra')}
-              aria-pressed={economyMode === 'ultra'}
+              onClick={() => onEconomyModeChange('gigachat_fast')}
+              aria-pressed={economyMode === 'gigachat_fast'}
               className={`flex w-full flex-col gap-1.5 rounded-xl border p-4 text-left transition-colors ${
-                economyMode === 'ultra'
+                economyMode === 'gigachat_fast'
                   ? 'border-[#2563EB] bg-blue-50/40 dark:border-blue-500/80 dark:bg-blue-950/35'
                   : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0F172A] dark:hover:bg-slate-800/60'
               }`}
             >
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                <span className="text-sm font-bold text-slate-950 dark:text-white">ИИ Эконом</span>
+                <span className="text-sm font-bold text-slate-950 dark:text-white">
+                  GigaChat Быстрый (Lite)
+                </span>
                 <span className="font-mono text-xs font-medium text-[#2563EB] dark:text-blue-400">
-                  gemini-3.1-flash-lite
+                  GigaChat-2 · ~200 ток.
                 </span>
               </div>
               <span className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Лёгкая модель без лишних размышлений и короткий промпт по VK Видео, Rutube,
-                AniLibria и AnimeGO.
+                Быстрый поиск через лёгкую модель GigaChat-2: исправляет опечатки, определяет формат
+                и сразу выдаёт чистые видео без карточек вариантов, кадров, диалога и долгого анализа.
               </span>
             </button>
 
             <button
               type="button"
-              onClick={() => onEconomyModeChange('balanced')}
-              aria-pressed={economyMode === 'balanced'}
+              onClick={() => onEconomyModeChange('direct')}
+              aria-pressed={economyMode === 'direct'}
               className={`flex w-full flex-col gap-1.5 rounded-xl border p-4 text-left transition-colors ${
-                economyMode === 'balanced'
-                  ? 'border-[#2563EB] bg-blue-50/40 dark:border-blue-500/80 dark:bg-blue-950/35'
+                economyMode === 'direct'
+                  ? 'border-emerald-600 bg-emerald-50/40 dark:border-emerald-500/80 dark:bg-emerald-950/35'
                   : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-[#0F172A] dark:hover:bg-slate-800/60'
               }`}
             >
               <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                <span className="text-sm font-bold text-slate-950 dark:text-white">ИИ Стандарт</span>
-                <span className="font-mono text-xs font-medium text-slate-500 dark:text-slate-400">
-                  gemini-4-hydrogen
+                <span className="text-sm font-bold text-slate-950 dark:text-white">
+                  Прямой поиск по площадкам
+                </span>
+                <span className="font-mono text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                  0 токенов
                 </span>
               </div>
               <span className="text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Глубокий поиск через нейросеть для сложных запросов с низким уровнем размышлений.
+                Одновременный запрос напрямую к VK Видео, Rutube, AnimeVost, AniLibria,
+                YummyAnime, Dailymotion и Archive.org без расхода квоты нейросети.
               </span>
             </button>
           </div>

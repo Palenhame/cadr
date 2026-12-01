@@ -228,10 +228,18 @@ export function VideoPreviewModal({
           ? 1
           : undefined);
 
+      const existingReplacedId = preview?.replacedFromUrl
+        ? buildWatchHistoryId({
+            seriesUrl,
+            activeUrl: preview.replacedFromUrl,
+          })
+        : undefined;
+
       return {
+        ...(existingReplacedId ? { id: existingReplacedId } : {}),
         title: showTitle,
-        platform: video.platform,
-        channel: video.channel,
+        platform: preview?.platform ?? video.platform,
+        channel: preview?.channel || video.channel,
         thumbnail: context?.seriesPoster || loadedSeriesPoster || preview?.thumbnail || video.thumbnail,
         seriesUrl,
         totalEpisodes: totalEps,
@@ -246,6 +254,9 @@ export function VideoPreviewModal({
     [
       video,
       preview?.sourceUrl,
+      preview?.replacedFromUrl,
+      preview?.platform,
+      preview?.channel,
       preview?.thumbnail,
       preview?.title,
       durationSec,
@@ -345,7 +356,10 @@ export function VideoPreviewModal({
     pendingQualitySwitchRef.current = null;
     setDurationSec(video.durationSeconds || 0);
 
-    apiResolvePreview(video.url, controller.signal, quality)
+    apiResolvePreview(video.url, controller.signal, quality, {
+      title: video.title,
+      durationSeconds: video.durationSeconds,
+    })
       .then((info) => {
         if (!controller.signal.aborted) {
           setPreview(info);
@@ -470,11 +484,22 @@ export function VideoPreviewModal({
           }
           seekAndPlay();
         });
+        let networkRecoveryAttempts = 0;
+        let mediaRecoveryAttempts = 0;
         hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (data.fatal) {
-            hls.destroy();
-            triggerFallbackOrError('Не удалось воспроизвести HLS-поток');
+          if (!data.fatal) return;
+          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 2) {
+            networkRecoveryAttempts += 1;
+            hls.startLoad();
+            return;
           }
+          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 2) {
+            mediaRecoveryAttempts += 1;
+            hls.recoverMediaError();
+            return;
+          }
+          hls.destroy();
+          triggerFallbackOrError('Не удалось воспроизвести HLS-поток');
         });
       } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
         el.src = activeMediaUrl;
@@ -618,15 +643,30 @@ export function VideoPreviewModal({
 
   if (!video) return null;
 
-  const savedVideo = library.find((item) => item.sourceUrl === video.url);
+  const effectiveSourceUrl =
+    preview?.sourceUrl && isSafeHttpUrl(preview.sourceUrl) ? preview.sourceUrl : video.url;
+  const effectivePlatform = preview?.platform ?? video.platform;
+  const effectiveVideoForDownload: VideoSearchResult = preview?.replacedFromUrl
+    ? {
+        ...video,
+        url: effectiveSourceUrl,
+        platform: effectivePlatform,
+        channel: preview.channel || video.channel,
+        durationSeconds: preview.durationSeconds ?? video.durationSeconds,
+      }
+    : video;
+
+  const savedVideo = library.find(
+    (item) => item.sourceUrl === effectiveSourceUrl || item.sourceUrl === video.url,
+  );
   const activeJob = downloads.find(
     (job) =>
-      job.url === video.url &&
+      (job.url === effectiveSourceUrl || job.url === video.url) &&
       (job.status === 'queued' ||
         job.status === 'extracting' ||
         job.status === 'downloading'),
   );
-  const safeHref = isSafeHttpUrl(video.url) ? video.url : '#';
+  const safeHref = isSafeHttpUrl(effectiveSourceUrl) ? effectiveSourceUrl : '#';
 
   const jumpBy = (seconds: number) => {
     const el = videoRef.current;
@@ -708,7 +748,19 @@ export function VideoPreviewModal({
                 {isEmbedMode ? 'Встроенный плеер площадки' : 'Просмотр без рекламы'}
               </span>
               <span aria-hidden="true">·</span>
-              <span>{platformLabel(video.platform)}</span>
+              <span>{platformLabel(effectivePlatform)}</span>
+              {preview?.replacedFromUrl && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span
+                    data-testid="preview-mirror-replaced-badge"
+                    title={preview.replacedReason}
+                    className="font-medium text-emerald-400"
+                  >
+                    Бесплатный источник (автозамена)
+                  </span>
+                </>
+              )}
               {!isEmbedMode && realQualityLabel && (
                 <>
                   <span aria-hidden="true">·</span>
@@ -952,7 +1004,9 @@ export function VideoPreviewModal({
                       setShowNextPrompt(true);
                     }
                   }}
-                  onError={() => {
+                  onError={(e) => {
+                    const el = e.currentTarget;
+                    if (!el.getAttribute('src') && !hlsRef.current) return;
                     if (preview) {
                       if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
                         setUseEmbedFallback(true);
@@ -1324,7 +1378,7 @@ export function VideoPreviewModal({
             ) : (
               <button
                 type="button"
-                onClick={() => onDownload(video)}
+                onClick={() => onDownload(effectiveVideoForDownload)}
                 aria-label={`Скачать (${qualityText}${estimatedSize ? ` · ${estimatedSize}` : ''})`}
                 title={`Скачать (${qualityText}${estimatedSize ? ` · ${estimatedSize}` : ''})`}
                 className="inline-flex min-h-[38px] items-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-zinc-100 transition-colors hover:border-[#2563EB] hover:bg-[#2563EB] hover:text-white"

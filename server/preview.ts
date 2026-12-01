@@ -14,13 +14,15 @@ import {
   isSafeHttpUrl,
 } from '../src/shared/videoUtils.ts';
 import { fetchReleaseEpisodes } from './episodes.ts';
+import { findFreePlayableMirror, isPaywallOrBlockedError } from './freeMirror.ts';
 import { assertSafeExternalUrl } from './security.ts';
 import { fetchAndSmartParsePage } from './smartWebParser.ts';
-import { extractStreamForUrl } from './videoDownloader.ts';
+import { extractStreamForUrl, type ExtractedStream } from './videoDownloader.ts';
 
 export interface PreviewSessionVariant {
   id: string;
   streamUrl: string;
+  fallbackStreamUrls?: string[];
   kind: 'mp4' | 'hls';
   height?: number;
   label: string;
@@ -29,6 +31,7 @@ export interface PreviewSessionVariant {
 export interface PreviewSession {
   token: string;
   streamUrl: string;
+  fallbackStreamUrls?: string[];
   kind: 'mp4' | 'hls';
   referer?: string;
   variants?: Record<string, PreviewSessionVariant>;
@@ -166,18 +169,130 @@ function cleanErrorMessage(err: unknown): string {
   return 'Прямой поток недоступен с сервера — открыт встроенный плеер площадки';
 }
 
+function buildPreviewInfoFromExtracted(params: {
+  extracted: ExtractedStream;
+  targetUrl: string;
+  platform: PreviewInfo['platform'];
+  embedUrl?: string;
+  fallbackTitle?: string;
+  fallbackDuration?: number;
+  fallbackThumb?: string;
+  replacedFromUrl?: string;
+  replacedReason?: string;
+}): PreviewInfo {
+  const {
+    extracted,
+    targetUrl,
+    platform,
+    embedUrl,
+    fallbackTitle,
+    fallbackDuration,
+    fallbackThumb,
+    replacedFromUrl,
+    replacedReason,
+  } = params;
+  const token = crypto.randomBytes(16).toString('hex');
+  const sessionVariants: Record<string, PreviewSessionVariant> = {};
+  const qualityOptions: PreviewQualityOption[] = [];
+
+  if (extracted.variants && extracted.variants.length > 0) {
+    for (const variant of extracted.variants) {
+      if (!isSafeHttpUrl(variant.streamUrl)) continue;
+      const safeFallbacks = (variant.fallbackStreamUrls ?? []).filter((u) => isSafeHttpUrl(u));
+      sessionVariants[variant.id] = {
+        id: variant.id,
+        streamUrl: variant.streamUrl,
+        fallbackStreamUrls: safeFallbacks.length > 0 ? safeFallbacks : undefined,
+        kind: variant.kind,
+        height: variant.height,
+        label: variant.label,
+      };
+      qualityOptions.push({
+        id: variant.id,
+        label: variant.label,
+        height: variant.height,
+        kind: variant.kind,
+        mediaUrl: `/api/preview/media/${token}?q=${encodeURIComponent(variant.id)}`,
+      });
+    }
+  }
+
+  const activeVariant =
+    qualityOptions.find((opt) => sessionVariants[opt.id]?.streamUrl === extracted.streamUrl) ??
+    qualityOptions[0];
+
+  const fallbackQualityId = extracted.selectedHeight ? `${extracted.selectedHeight}p` : undefined;
+  if (qualityOptions.length === 0 && fallbackQualityId) {
+    sessionVariants[fallbackQualityId] = {
+      id: fallbackQualityId,
+      streamUrl: extracted.streamUrl,
+      kind: extracted.kind,
+      height: extracted.selectedHeight,
+      label: formatResolutionHeight(extracted.selectedHeight),
+    };
+    qualityOptions.push({
+      id: fallbackQualityId,
+      label: formatResolutionHeight(extracted.selectedHeight),
+      height: extracted.selectedHeight,
+      kind: extracted.kind,
+      mediaUrl: `/api/preview/media/${token}?q=${encodeURIComponent(fallbackQualityId)}`,
+    });
+  }
+
+  const activeFallbackUrls = activeVariant
+    ? sessionVariants[activeVariant.id]?.fallbackStreamUrls
+    : undefined;
+
+  sessions.set(token, {
+    token,
+    streamUrl: extracted.streamUrl,
+    fallbackStreamUrls: activeFallbackUrls,
+    kind: extracted.kind,
+    referer: extracted.referer,
+    variants: Object.keys(sessionVariants).length > 0 ? sessionVariants : undefined,
+    createdAt: Date.now(),
+  });
+
+  const activeQualityId = activeVariant?.id ?? fallbackQualityId;
+  const activeQualityHeight = activeVariant?.height ?? extracted.selectedHeight;
+  const primaryMediaUrl = activeVariant ? activeVariant.mediaUrl : `/api/preview/media/${token}`;
+
+  return {
+    token,
+    kind: extracted.kind,
+    mediaUrl: primaryMediaUrl,
+    fallbackEmbedUrl: embedUrl,
+    title: extracted.title || fallbackTitle || 'Предпросмотр видео',
+    channel: extracted.channel,
+    platform,
+    durationSeconds: extracted.durationSeconds ?? fallbackDuration,
+    durationLabel: formatDuration(extracted.durationSeconds ?? fallbackDuration),
+    thumbnail: extracted.thumbnail || fallbackThumb,
+    sourceUrl: targetUrl,
+    ...(replacedFromUrl ? { replacedFromUrl } : {}),
+    ...(replacedReason ? { replacedReason } : {}),
+    activeQualityId,
+    activeQualityHeight,
+    qualities: qualityOptions.length > 0 ? qualityOptions : undefined,
+  };
+}
+
 export async function resolvePreviewSession(
   rawUrl: string,
   signal: AbortSignal,
   requestedQuality: VideoQuality = 'best',
+  hints?: { title?: string; durationSeconds?: number },
 ): Promise<PreviewInfo> {
   await assertSafeExternalUrl(rawUrl);
   pruneExpiredSessions();
 
   // If the user previewed a Rutube playlist directly, unwrap Episode 1 so playback starts immediately
   let targetUrl = rawUrl;
-  let fallbackTitle: string | undefined;
-  let fallbackDuration: number | undefined;
+  let fallbackTitle: string | undefined = hints?.title?.trim() || undefined;
+  let fallbackDuration: number | undefined =
+    typeof hints?.durationSeconds === 'number' && hints.durationSeconds > 0
+      ? hints.durationSeconds
+      : undefined;
   let fallbackThumb: string | undefined;
 
   if (extractRutubePlaylistId(rawUrl)) {
@@ -204,89 +319,53 @@ export async function resolvePreviewSession(
     const extracted = await extractStreamForUrl(targetUrl, requestedQuality, signal);
     await assertSafeExternalUrl(extracted.streamUrl);
 
-    const token = crypto.randomBytes(16).toString('hex');
-    const sessionVariants: Record<string, PreviewSessionVariant> = {};
-    const qualityOptions: PreviewQualityOption[] = [];
-
-    if (extracted.variants && extracted.variants.length > 0) {
-      for (const variant of extracted.variants) {
-        if (!isSafeHttpUrl(variant.streamUrl)) continue;
-        sessionVariants[variant.id] = {
-          id: variant.id,
-          streamUrl: variant.streamUrl,
-          kind: variant.kind,
-          height: variant.height,
-          label: variant.label,
-        };
-        qualityOptions.push({
-          id: variant.id,
-          label: variant.label,
-          height: variant.height,
-          kind: variant.kind,
-          mediaUrl: `/api/preview/media/${token}?q=${encodeURIComponent(variant.id)}`,
-        });
-      }
-    }
-
-    const activeVariant =
-      qualityOptions.find(
-        (opt) => sessionVariants[opt.id]?.streamUrl === extracted.streamUrl,
-      ) ?? qualityOptions[0];
-
-    const fallbackQualityId = extracted.selectedHeight
-      ? `${extracted.selectedHeight}p`
-      : undefined;
-    if (qualityOptions.length === 0 && fallbackQualityId) {
-      sessionVariants[fallbackQualityId] = {
-        id: fallbackQualityId,
-        streamUrl: extracted.streamUrl,
-        kind: extracted.kind,
-        height: extracted.selectedHeight,
-        label: formatResolutionHeight(extracted.selectedHeight),
-      };
-      qualityOptions.push({
-        id: fallbackQualityId,
-        label: formatResolutionHeight(extracted.selectedHeight),
-        height: extracted.selectedHeight,
-        kind: extracted.kind,
-        mediaUrl: `/api/preview/media/${token}?q=${encodeURIComponent(fallbackQualityId)}`,
-      });
-    }
-
-    sessions.set(token, {
-      token,
-      streamUrl: extracted.streamUrl,
-      kind: extracted.kind,
-      referer: extracted.referer,
-      variants: Object.keys(sessionVariants).length > 0 ? sessionVariants : undefined,
-      createdAt: Date.now(),
-    });
-
-    const activeQualityId = activeVariant?.id ?? fallbackQualityId;
-    const activeQualityHeight = activeVariant?.height ?? extracted.selectedHeight;
-    const primaryMediaUrl = activeVariant
-      ? activeVariant.mediaUrl
-      : `/api/preview/media/${token}`;
-
-    return {
-      token,
-      kind: extracted.kind,
-      mediaUrl: primaryMediaUrl,
-      fallbackEmbedUrl: embedUrl,
-      title: extracted.title || fallbackTitle || 'Предпросмотр видео',
-      channel: extracted.channel,
+    return buildPreviewInfoFromExtracted({
+      extracted,
+      targetUrl,
       platform,
-      durationSeconds: extracted.durationSeconds ?? fallbackDuration,
-      durationLabel: formatDuration(extracted.durationSeconds ?? fallbackDuration),
-      thumbnail: extracted.thumbnail || fallbackThumb,
-      sourceUrl: targetUrl,
-      activeQualityId,
-      activeQualityHeight,
-      qualities: qualityOptions.length > 0 ? qualityOptions : undefined,
-    };
+      embedUrl,
+      fallbackTitle,
+      fallbackDuration,
+      fallbackThumb,
+    });
   } catch (directErr) {
     if (signal.aborted) {
       throw directErr;
+    }
+
+    const errText = cleanErrorMessage(directErr);
+
+    // Tier 1.5: Automatic Free Playable Mirror Fallback when source requires paid subscription
+    // (Rutube START/PREMIER) or is blocked by copyright / VPN / region rules!
+    if (isPaywallOrBlockedError(errText)) {
+      try {
+        const mirror = await findFreePlayableMirror({
+          blockedUrl: targetUrl,
+          title: fallbackTitle,
+          durationSeconds: fallbackDuration,
+          requestedQuality,
+          signal,
+          deps: {
+            extractStream: (u, q, sig) => extractStreamForUrl(u, q, sig),
+          },
+        });
+        if (mirror) {
+          await assertSafeExternalUrl(mirror.extracted.streamUrl);
+          return buildPreviewInfoFromExtracted({
+            extracted: mirror.extracted,
+            targetUrl: mirror.mirrorUrl,
+            platform: mirror.mirrorPlatform,
+            embedUrl: buildPlatformEmbedUrl(mirror.mirrorUrl),
+            fallbackTitle: fallbackTitle || mirror.mirrorTitle,
+            fallbackDuration: mirror.extracted.durationSeconds ?? fallbackDuration,
+            fallbackThumb: mirror.extracted.thumbnail || fallbackThumb,
+            replacedFromUrl: rawUrl,
+            replacedReason: mirror.replacedReason,
+          });
+        }
+      } catch {
+        // Proceed to standard error handling if mirror search fails
+      }
     }
 
     // Tier 2: Try to find an embedded player on generic web pages if we don't have one yet
@@ -304,6 +383,15 @@ export async function resolvePreviewSession(
       }
     }
 
+    if (
+      platform === 'rutube' &&
+      /подписк|оформить\s+можно\s+на\s+сайте|правообладател|блокир|blocking_rule|subscription|регион|ограничен|drm/i.test(
+        errText,
+      )
+    ) {
+      throw new Error(errText);
+    }
+
     if (embedUrl && isSafeHttpUrl(embedUrl)) {
       const token = crypto.randomBytes(16).toString('hex');
       return {
@@ -312,7 +400,7 @@ export async function resolvePreviewSession(
         mediaUrl: embedUrl,
         embedUrl,
         fallbackEmbedUrl: embedUrl,
-        fallbackReason: cleanErrorMessage(directErr),
+        fallbackReason: errText,
         title: fallbackTitle || 'Предпросмотр видео',
         channel: platform,
         platform,
@@ -323,6 +411,6 @@ export async function resolvePreviewSession(
       };
     }
 
-    throw new Error(cleanErrorMessage(directErr));
+    throw new Error(errText);
   }
 }

@@ -64,3 +64,17 @@ test('scoreWikipediaReconItems in strict mode still rejects unrelated articles f
   const ranked = scoreWikipediaReconItems(unrelatedItems, 'тиокеанский горизонт', false);
   assert.equal(ranked.length, 0);
 });
+
+test('extractCleanMediaTitleFromReconTitle strips ASCII hyphen site suffixes and rejects generic encyclopedia titles', () => {
+  assert.equal(extractCleanMediaTitleFromReconTitle('Геймеры - Википедия'), '');
+  assert.equal(extractCleanMediaTitleFromReconTitle('Кинопоиск - Википедия'), '');
+  assert.equal(extractCleanMediaTitleFromReconTitle('Киберспорт — Википедия'), '');
+  assert.equal(
+    extractCleanMediaTitleFromReconTitle('Аватар короля (телесериал) - Википедия'),
+    'Аватар короля',
+  );
+  assert.equal(
+    extractCleanMediaTitleFromReconTitle('Влюбиться в твою улыбку (сериал, 2021) - Кинопоиск'),
+    'Влюбиться в твою улыбку',
+  );
+});

@@ -12,9 +12,12 @@ import type {
   FavoriteItem,
   FavoriteUpsertPayload,
   LibraryVideo,
+  SearchClarificationTurn,
   SearchProgressEvent,
   SearchResponse,
   SearchScope,
+  SelectedTitlePick,
+  TitleSuggestionCard,
   TokenStats,
   VideoQuality,
   VideoSearchResult,
@@ -85,9 +88,7 @@ export default function App() {
   // Search state
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<SearchScope>('priority');
-  const [economyMode, setEconomyMode] = useState<EconomyMode>(
-    import.meta.env.VITE_DEFAULT_SEARCH_MODE === 'gigachat' ? 'gigachat' : 'ultra',
-  );
+  const [economyMode, setEconomyMode] = useState<EconomyMode>('gigachat');
   const [quality, setQuality] = useState<VideoQuality>('best');
   const [isSearching, setIsSearching] = useState(false);
   const [isSearchingDeeper, setIsSearchingDeeper] = useState(false);
@@ -96,6 +97,8 @@ export default function App() {
   const [searchResponse, setSearchResponse] = useState<SearchResponse | null>(null);
   const [searchProgress, setSearchProgress] = useState<SearchProgressEvent | null>(null);
   const [searchProgressLog, setSearchProgressLog] = useState<SearchProgressEvent[]>([]);
+  const [clarifications, setClarifications] = useState<SearchClarificationTurn[]>([]);
+  const [selectedTitle, setSelectedTitle] = useState<SelectedTitlePick | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
 
   // Persistent data state
@@ -282,10 +285,24 @@ export default function App() {
       query?: string;
       economyMode?: EconomyMode;
       forceRefresh?: boolean;
+      clarifications?: SearchClarificationTurn[];
+      selectedTitle?: SelectedTitlePick | null;
     }) => {
       const targetQuery = (override?.query ?? query).trim();
       if (!targetQuery) return;
       const targetMode = override?.economyMode ?? economyMode;
+      const activeClarifications =
+        override && 'clarifications' in override
+          ? (override.clarifications ?? [])
+          : [];
+      const activeSelectedTitle =
+        override && 'selectedTitle' in override
+          ? (override.selectedTitle ?? null)
+          : override?.forceRefresh && !override?.query
+            ? selectedTitle
+            : null;
+      setClarifications(activeClarifications);
+      setSelectedTitle(activeSelectedTitle);
 
       searchAbortRef.current?.abort();
       const controller = new AbortController();
@@ -296,19 +313,31 @@ export default function App() {
       setDeeperRoundNotice(null);
       setSearchError(null);
       const initialEvent: SearchProgressEvent = {
-        stage: targetMode === 'gigachat' ? 'analyzing' : 'searching',
+        stage: targetMode === 'gigachat' || targetMode === 'gigachat_fast' ? 'analyzing' : 'searching',
         step: 1,
         totalSteps: targetMode === 'gigachat' ? 4 : 2,
         title:
           targetMode === 'gigachat'
-            ? 'Подключаемся к GigaChat для глубокого поиска…'
-            : targetMode === 'direct'
-              ? 'Запускаем прямой поиск по 11 площадкам…'
-              : 'Запускаем ИИ-поиск видео…',
+            ? activeSelectedTitle
+              ? `Ищем серии и видео для «${activeSelectedTitle.title}»…`
+              : activeClarifications.length > 0
+                ? 'Уточняем поиск с GigaChat по вашему ответу…'
+                : 'Подключаемся к GigaChat для глубокого поиска…'
+            : targetMode === 'gigachat_fast'
+              ? 'GigaChat Быстрый (Lite): разбираем запрос…'
+              : targetMode === 'direct'
+                ? 'Запускаем прямой поиск по 11 площадкам…'
+                : 'Запускаем ИИ-поиск видео…',
         detail:
           targetMode === 'gigachat'
-            ? 'Анализируем запрос, определяем тип контента и точное название…'
-            : undefined,
+            ? activeSelectedTitle
+              ? 'Подбираем все доступные серии, плейлисты и озвучки без лишних вариантов…'
+              : activeClarifications.length > 0
+                ? `Учитываем уточнение: ${activeClarifications[activeClarifications.length - 1]?.answer}`
+                : 'Анализируем запрос, определяем тип контента, подбираем тайтлы и кадры…'
+            : targetMode === 'gigachat_fast'
+              ? 'Исправляем опечатки и сразу ищем видео по площадкам…'
+              : undefined,
       };
       setSearchProgress(initialEvent);
       setSearchProgressLog([initialEvent]);
@@ -320,6 +349,8 @@ export default function App() {
             scope,
             economyMode: targetMode,
             forceRefresh: override?.forceRefresh,
+            clarifications: activeClarifications.length > 0 ? activeClarifications : undefined,
+            selectedTitle: activeSelectedTitle ?? undefined,
           },
           (event) => {
             if (controller.signal.aborted) return;
@@ -348,7 +379,146 @@ export default function App() {
         }
       }
     },
-    [query, scope, economyMode, refreshStats],
+    [query, scope, economyMode, selectedTitle, refreshStats],
+  );
+
+  const handleClarifySearch = useCallback(
+    (question: string, answer: string) => {
+      const trimmedAnswer = answer.trim();
+      if (!trimmedAnswer) return;
+      const baseQuery = (searchResponse?.query || query).trim();
+      if (!baseQuery) return;
+
+      const shownTitles = Array.from(
+        new Set(
+          [
+            ...(searchResponse?.titleSuggestions?.map((s) => s.title) ?? []),
+            searchResponse?.deepAnalysis?.canonicalTitle ?? '',
+          ]
+            .map((t) => t.trim())
+            .filter((t) => t.length > 0),
+        ),
+      ).slice(0, 6);
+
+      const shownVideoTitles = (searchResponse?.results ?? [])
+        .map((r) => r.title.trim())
+        .filter((t) => t.length > 0)
+        .slice(0, 4);
+
+      const assistantSummary =
+        searchResponse?.deepAnalysis?.summary?.trim() ||
+        (searchResponse?.deepAnalysis?.canonicalTitle
+          ? `Показаны результаты по «${searchResponse.deepAnalysis.canonicalTitle}»`
+          : undefined);
+
+      const nextClarifications: SearchClarificationTurn[] = [
+        ...clarifications,
+        {
+          question: question.trim() || 'Уточнение',
+          answer: trimmedAnswer,
+          ...(assistantSummary ? { assistantSummary } : {}),
+          ...(shownTitles.length > 0 ? { shownTitles } : {}),
+          ...(shownVideoTitles.length > 0 ? { shownVideoTitles } : {}),
+          ...(searchResponse?.deepAnalysis?.contentType
+            ? { contentType: searchResponse.deepAnalysis.contentType }
+            : {}),
+        },
+      ];
+
+      // If the user explicitly picked one of the already offered TitleSuggestionCards inside the dialogue
+      // (e.g., clicked/typed "Монолог фармацевта 3 сезон. Часть 1"), lock selectedTitle immediately so
+      // GigaChat searches videos directly instead of re-showing "Варианты по запросу"!
+      const normKey = (s: string) =>
+        s
+          .toLowerCase()
+          .replace(/ё/g, 'е')
+          .replace(/[^\p{L}\p{N}]+/gu, ' ')
+          .trim();
+      const answerNorm = normKey(trimmedAnswer);
+      const isExploratoryOrQuestion =
+        trimmedAnswer.includes('?') ||
+        /(?:не\s+то|покажи|друг(?:ое|ой|ие)|что\s+(?:уже\s+)?вышл|какие|ещ[её]|список)/i.test(
+          trimmedAnswer,
+        );
+      const matchedSuggestion =
+        !isExploratoryOrQuestion && answerNorm.length >= 3
+          ? (searchResponse?.titleSuggestions ?? []).find((s) => {
+              const tNorm = normKey(s.title);
+              const origNorm = s.originalTitle ? normKey(s.originalTitle) : '';
+              return (
+                (tNorm.length >= 3 && (answerNorm === tNorm || answerNorm.includes(tNorm) || tNorm.includes(answerNorm))) ||
+                (origNorm.length >= 3 && (answerNorm === origNorm || answerNorm.includes(origNorm)))
+              );
+            })
+          : undefined;
+      const lockedPick: SelectedTitlePick | undefined = matchedSuggestion
+        ? {
+            title: matchedSuggestion.title,
+            originalTitle: matchedSuggestion.originalTitle,
+            contentType: matchedSuggestion.contentType,
+            year: matchedSuggestion.year,
+          }
+        : undefined;
+
+      if (economyMode !== 'gigachat') {
+        setEconomyMode('gigachat');
+      }
+      void handleSearch({
+        query: baseQuery,
+        economyMode: 'gigachat',
+        forceRefresh: true,
+        clarifications: nextClarifications,
+        ...(lockedPick ? { selectedTitle: lockedPick } : {}),
+      });
+    },
+    [clarifications, economyMode, handleSearch, query, searchResponse],
+  );
+
+  const handleResetClarifications = useCallback(() => {
+    const baseQuery = (searchResponse?.query || query).trim();
+    setClarifications([]);
+    if (!baseQuery) return;
+    void handleSearch({
+      query: baseQuery,
+      forceRefresh: true,
+      clarifications: [],
+    });
+  }, [handleSearch, query, searchResponse?.query]);
+
+  const handleSelectTitleSuggestion = useCallback(
+    (suggestion: TitleSuggestionCard) => {
+      let targetQuery = (suggestion.title || suggestion.searchQuery || '').trim();
+      if (!targetQuery) return;
+      // Strip filler words like "все серии" / "смотреть онлайн" from the visible search query
+      // so recon and exact title matching stay clean and accurate.
+      targetQuery = targetQuery
+        .replace(/(?:^|\s)(?:все\s+серии|смотреть\s+онлайн|бесплатно)(?=$|\s)/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const isAsianDorama =
+        suggestion.contentType === 'series' &&
+        (/(?:китай|корея|япония|таиланд|тайвань)/i.test(suggestion.country || '') ||
+          /дорам/i.test(`${suggestion.description} ${suggestion.matchReason ?? ''} ${suggestion.searchQuery ?? ''}`));
+      if (isAsianDorama && !/(?:дорам|сериал)/i.test(targetQuery)) {
+        targetQuery = `${targetQuery} дорама`;
+      } else if (suggestion.contentType === 'anime' && !/(?:аниме|дунхуа)/i.test(targetQuery)) {
+        targetQuery = `${targetQuery} аниме`;
+      }
+      const picked: SelectedTitlePick = {
+        title: suggestion.title.trim(),
+        originalTitle: suggestion.originalTitle?.trim() || undefined,
+        contentType: suggestion.contentType,
+        year: suggestion.year?.trim() || undefined,
+        country: suggestion.country?.trim() || undefined,
+      };
+      setQuery(targetQuery);
+      void handleSearch({
+        query: targetQuery,
+        clarifications: [],
+        selectedTitle: picked,
+      });
+    },
+    [handleSearch],
   );
 
   const handleSearchDeeper = useCallback(async () => {
@@ -386,6 +556,8 @@ export default function App() {
           forceRefresh: true,
           depth: nextDepth,
           excludeUrls,
+          clarifications: clarifications.length > 0 ? clarifications : undefined,
+          selectedTitle: selectedTitle ?? undefined,
         },
         (event) => {
           if (controller.signal.aborted) return;
@@ -440,6 +612,11 @@ export default function App() {
           results: [...freshUnique, ...prev.results],
           sourcesUsed: mergedSources.length > 0 ? mergedSources : prev.sourcesUsed,
           suggestedTitles: deeperResult.suggestedTitles ?? prev.suggestedTitles,
+          clarification: deeperResult.clarification ?? prev.clarification,
+          titleSuggestions:
+            deeperResult.titleSuggestions && deeperResult.titleSuggestions.length > 0
+              ? deeperResult.titleSuggestions
+              : prev.titleSuggestions,
           deepAnalysis: deeperResult.deepAnalysis
             ? {
                 ...deeperResult.deepAnalysis,
@@ -481,7 +658,7 @@ export default function App() {
         setIsSearchingDeeper(false);
       }
     }
-  }, [searchResponse, query, isSearching, isSearchingDeeper, scope, economyMode, refreshStats]);
+  }, [searchResponse, query, isSearching, isSearchingDeeper, scope, economyMode, clarifications, selectedTitle, refreshStats]);
 
   const handleDownloadSearchResult = useCallback(
     async (video: VideoSearchResult) => {
@@ -986,8 +1163,12 @@ export default function App() {
             searchProgressLog={searchProgressLog}
             searchError={searchError}
             searchResponse={searchResponse}
+            clarifications={clarifications}
             onSearch={handleSearch}
             onSearchDeeper={() => void handleSearchDeeper()}
+            onClarifySearch={handleClarifySearch}
+            onResetClarifications={handleResetClarifications}
+            onSelectTitleSuggestion={handleSelectTitleSuggestion}
             library={library}
             watchHistory={watchHistory}
             favorites={favorites}

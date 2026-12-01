@@ -15,7 +15,15 @@ export type VideoPlatform =
 
 export type SearchScope = 'priority' | 'movies' | 'anime' | 'vk' | 'rutube' | 'all';
 
-export type EconomyMode = 'gigachat' | 'ultra' | 'balanced' | 'direct';
+export type EconomyMode = 'gigachat' | 'gigachat_fast' | 'ultra' | 'balanced' | 'direct';
+
+export type ReleaseStatus = 'released' | 'ongoing' | 'not_released' | 'unknown';
+
+export interface SearchReferenceLink {
+  title: string;
+  url: string;
+  source: string;
+}
 
 export type VideoQuality = 'best' | '720p' | '480p';
 
@@ -48,6 +56,51 @@ export interface SearchProgressEvent {
   suggestedTitles?: string[];
   candidatesCount?: number;
   sourcesCount?: number;
+  titleSuggestionsCount?: number;
+}
+
+export interface SearchClarificationTurn {
+  question: string;
+  answer: string;
+  assistantSummary?: string;
+  shownTitles?: string[];
+  shownVideoTitles?: string[];
+  contentType?: MediaContentType;
+}
+
+export interface SearchClarificationOption {
+  label: string;
+  answer: string;
+  hint?: string;
+}
+
+export interface SearchClarification {
+  question: string;
+  options: SearchClarificationOption[];
+  allowFreeText?: boolean;
+}
+
+export interface TitleSuggestionCard {
+  id: string;
+  title: string;
+  originalTitle?: string;
+  contentType: MediaContentType;
+  year?: string;
+  country?: string;
+  episodesInfo?: string;
+  description: string;
+  matchReason?: string;
+  posterUrl?: string;
+  frames: string[];
+  searchQuery: string;
+}
+
+export interface SelectedTitlePick {
+  title: string;
+  originalTitle?: string;
+  contentType?: MediaContentType;
+  year?: string;
+  country?: string;
 }
 
 export interface DeepSearchAnalysis {
@@ -58,6 +111,10 @@ export interface DeepSearchAnalysis {
   keptCount: number;
   filteredOutCount: number;
   summary?: string;
+  isBroadQuery?: boolean;
+  releaseStatus?: ReleaseStatus;
+  releaseStatusNote?: string;
+  referenceLinks?: SearchReferenceLink[];
 }
 
 export interface VideoSearchResult {
@@ -72,6 +129,9 @@ export interface VideoSearchResult {
   snippet?: string;
   publishedAt?: string;
   episodesCount?: number;
+  episodesAired?: number;
+  episodesTotal?: number;
+  releaseStatus?: ReleaseStatus;
   hasEpisodes?: boolean;
   downloadableHint: 'direct' | 'extractor' | 'web';
   aiTag?: string;
@@ -115,6 +175,8 @@ export interface PreviewInfo {
   durationLabel?: string;
   thumbnail?: string;
   sourceUrl: string;
+  replacedFromUrl?: string;
+  replacedReason?: string;
   activeQualityId?: string;
   activeQualityHeight?: number;
   qualities?: PreviewQualityOption[];
@@ -141,6 +203,9 @@ export interface SearchResponse {
   query: string;
   correctedQuery?: string;
   suggestedTitles?: string[];
+  clarification?: SearchClarification;
+  titleSuggestions?: TitleSuggestionCard[];
+  appliedClarifications?: SearchClarificationTurn[];
   scope: SearchScope;
   economyMode: EconomyMode;
   results: VideoSearchResult[];

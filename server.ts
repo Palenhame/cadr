@@ -7,7 +7,9 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type {
   EconomyMode,
+  SearchClarificationTurn,
   SearchScope,
+  SelectedTitlePick,
   VideoPlatform,
   VideoQuality,
   WatchItemKind,
@@ -76,7 +78,9 @@ async function startServer() {
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '64kb' }));
+  app.use(express.json({ limit: '128kb' }));
+
+  const VALID_MEDIA_TYPES = new Set(['movie', 'anime', 'cartoon', 'series', 'video', 'music']);
 
   const parseSearchDepthAndExcludes = (body: Record<string, unknown>) => {
     const rawDepth = typeof body.depth === 'number' ? Math.floor(body.depth) : 1;
@@ -93,7 +97,78 @@ async function startServer() {
         if (excludeUrls.length >= 200) break;
       }
     }
-    return { depth, excludeUrls };
+    const clarifications: SearchClarificationTurn[] = [];
+    if (Array.isArray(body.clarifications)) {
+      for (const entry of body.clarifications) {
+        if (!entry || typeof entry !== 'object') continue;
+        const rec = entry as Record<string, unknown>;
+        const question = typeof rec.question === 'string' ? rec.question.trim().slice(0, 240) : '';
+        const answer = typeof rec.answer === 'string' ? rec.answer.trim().slice(0, 240) : '';
+        if (answer.length > 0) {
+          const assistantSummary =
+            typeof rec.assistantSummary === 'string' && rec.assistantSummary.trim().length > 0
+              ? rec.assistantSummary.trim().slice(0, 320)
+              : undefined;
+          const shownTitles = Array.isArray(rec.shownTitles)
+            ? rec.shownTitles
+                .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+                .map((t) => t.trim().slice(0, 110))
+                .slice(0, 6)
+            : undefined;
+          const shownVideoTitles = Array.isArray(rec.shownVideoTitles)
+            ? rec.shownVideoTitles
+                .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+                .map((t) => t.trim().slice(0, 120))
+                .slice(0, 6)
+            : undefined;
+          const contentType =
+            typeof rec.contentType === 'string' && VALID_MEDIA_TYPES.has(rec.contentType)
+              ? (rec.contentType as SearchClarificationTurn['contentType'])
+              : undefined;
+
+          clarifications.push({
+            question: question || 'Уточнение пользователя',
+            answer,
+            ...(assistantSummary ? { assistantSummary } : {}),
+            ...(shownTitles && shownTitles.length > 0 ? { shownTitles } : {}),
+            ...(shownVideoTitles && shownVideoTitles.length > 0 ? { shownVideoTitles } : {}),
+            ...(contentType ? { contentType } : {}),
+          });
+        }
+        if (clarifications.length >= 6) break;
+      }
+    }
+    let selectedTitle: SelectedTitlePick | undefined;
+    if (body.selectedTitle && typeof body.selectedTitle === 'object') {
+      const st = body.selectedTitle as Record<string, unknown>;
+      const title = typeof st.title === 'string' ? st.title.trim().slice(0, 140) : '';
+      if (title.length >= 2) {
+        const originalTitle =
+          typeof st.originalTitle === 'string' && st.originalTitle.trim().length > 0
+            ? st.originalTitle.trim().slice(0, 140)
+            : undefined;
+        const contentType =
+          typeof st.contentType === 'string' && VALID_MEDIA_TYPES.has(st.contentType)
+            ? (st.contentType as SelectedTitlePick['contentType'])
+            : undefined;
+        const year =
+          typeof st.year === 'string' && st.year.trim().length > 0
+            ? st.year.trim().slice(0, 24)
+            : undefined;
+        const country =
+          typeof st.country === 'string' && st.country.trim().length > 0
+            ? st.country.trim().slice(0, 60)
+            : undefined;
+        selectedTitle = {
+          title,
+          ...(originalTitle ? { originalTitle } : {}),
+          ...(contentType ? { contentType } : {}),
+          ...(year ? { year } : {}),
+          ...(country ? { country } : {}),
+        };
+      }
+    }
+    return { depth, excludeUrls, clarifications, selectedTitle };
   };
 
   // --- AI Video Search (with VK Video & Rutube Priority + Token Cache) ---
@@ -113,13 +188,15 @@ async function startServer() {
       const economyMode: EconomyMode =
         body.economyMode === 'gigachat'
           ? 'gigachat'
-          : body.economyMode === 'balanced'
-            ? 'balanced'
-            : body.economyMode === 'direct' || body.economyMode === 'direct_rutube'
-              ? 'direct'
-              : 'ultra';
+          : body.economyMode === 'gigachat_fast'
+            ? 'gigachat_fast'
+            : body.economyMode === 'balanced'
+              ? 'balanced'
+              : body.economyMode === 'direct' || body.economyMode === 'direct_rutube'
+                ? 'direct'
+                : 'ultra';
       const forceRefresh = body.forceRefresh === true;
-      const { depth, excludeUrls } = parseSearchDepthAndExcludes(body);
+      const { depth, excludeUrls, clarifications, selectedTitle } = parseSearchDepthAndExcludes(body);
 
       if (!query) {
         res.status(400).json({ error: 'Введите запрос для поиска видео' });
@@ -133,6 +210,8 @@ async function startServer() {
         forceRefresh,
         depth,
         excludeUrls,
+        clarifications,
+        selectedTitle,
       });
       res.json(result);
     } catch (err) {
@@ -164,13 +243,15 @@ async function startServer() {
     const economyMode: EconomyMode =
       body.economyMode === 'gigachat'
         ? 'gigachat'
-        : body.economyMode === 'balanced'
-          ? 'balanced'
-          : body.economyMode === 'direct' || body.economyMode === 'direct_rutube'
-            ? 'direct'
-            : 'ultra';
+        : body.economyMode === 'gigachat_fast'
+          ? 'gigachat_fast'
+          : body.economyMode === 'balanced'
+            ? 'balanced'
+            : body.economyMode === 'direct' || body.economyMode === 'direct_rutube'
+              ? 'direct'
+              : 'ultra';
     const forceRefresh = body.forceRefresh === true;
-    const { depth, excludeUrls } = parseSearchDepthAndExcludes(body);
+    const { depth, excludeUrls, clarifications, selectedTitle } = parseSearchDepthAndExcludes(body);
 
     if (!query) {
       res.status(400).json({ error: 'Введите запрос для поиска видео' });
@@ -201,6 +282,8 @@ async function startServer() {
         forceRefresh,
         depth,
         excludeUrls,
+        clarifications,
+        selectedTitle,
         onProgress: (event) => {
           writeLine({ type: 'progress', event });
         },
@@ -246,6 +329,15 @@ async function startServer() {
     const rawQuality = typeof req.query.quality === 'string' ? req.query.quality.trim() : '';
     const requestedQuality: VideoQuality =
       rawQuality === '480p' || rawQuality === '720p' ? rawQuality : 'best';
+    const hintTitle =
+      typeof req.query.title === 'string' && req.query.title.trim().length > 0
+        ? req.query.title.trim().slice(0, 200)
+        : undefined;
+    const rawDuration = typeof req.query.duration === 'string' ? Number(req.query.duration) : NaN;
+    const hintDuration =
+      Number.isFinite(rawDuration) && rawDuration > 0 && rawDuration < 86400
+        ? Math.round(rawDuration)
+        : undefined;
 
     const controller = new AbortController();
     res.on('close', () => {
@@ -253,7 +345,10 @@ async function startServer() {
     });
 
     try {
-      const info = await resolvePreviewSession(rawUrl, controller.signal, requestedQuality);
+      const info = await resolvePreviewSession(rawUrl, controller.signal, requestedQuality, {
+        title: hintTitle,
+        durationSeconds: hintDuration,
+      });
       res.json(info);
     } catch (err) {
       if (controller.signal.aborted) return;
@@ -289,17 +384,41 @@ async function startServer() {
       }
 
       if (activeKind === 'hls') {
-        const { response, finalUrl } = await safeFetch(activeStreamUrl, {
-          signal: controller.signal,
-          timeoutMs: 14000,
-          headers: baseHeaders,
-        });
-        if (!response.ok) {
+        const candidateManifestUrls = [
+          activeStreamUrl,
+          ...(selectedVariant?.fallbackStreamUrls ?? session.fallbackStreamUrls ?? []),
+        ];
+        let manifestBody: string | null = null;
+        let manifestFinalUrl = activeStreamUrl;
+
+        for (const candidateUrl of candidateManifestUrls) {
+          try {
+            await assertSafeExternalUrl(candidateUrl);
+            const { response, finalUrl } = await safeFetch(candidateUrl, {
+              signal: controller.signal,
+              timeoutMs: 14000,
+              headers: baseHeaders,
+            });
+            if (response.ok) {
+              const text = await response.text();
+              if (text.includes('#EXTM3U')) {
+                manifestBody = text;
+                manifestFinalUrl = finalUrl;
+                break;
+              }
+            } else {
+              await response.body?.cancel().catch(() => {});
+            }
+          } catch {
+            // Try next CDN mirror
+          }
+        }
+
+        if (!manifestBody) {
           res.status(502).end();
           return;
         }
-        const manifest = await response.text();
-        const rewritten = rewriteHlsManifest(manifest, finalUrl, session.token);
+        const rewritten = rewriteHlsManifest(manifestBody, manifestFinalUrl, session.token);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'no-store');
         res.send(rewritten);
@@ -387,16 +506,32 @@ async function startServer() {
 
     try {
       await assertSafeExternalUrl(rawTarget);
-      const { response, finalUrl } = await safeFetch(rawTarget, {
-        signal: controller.signal,
-        timeoutMs: 20000,
-        headers: session.referer ? { Referer: session.referer } : undefined,
-      });
-      if (!response.ok) {
-        await response.body?.cancel().catch(() => {});
+      let fetched: Awaited<ReturnType<typeof safeFetch>> | null = null;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+          const result = await safeFetch(rawTarget, {
+            signal: controller.signal,
+            timeoutMs: 20000,
+            headers: session.referer ? { Referer: session.referer } : undefined,
+          });
+          if (result.response.ok) {
+            fetched = result;
+            break;
+          }
+          await result.response.body?.cancel().catch(() => {});
+          if (result.response.status < 500 && result.response.status !== 429) {
+            break;
+          }
+        } catch {
+          if (controller.signal.aborted || attempt === 1) throw new Error('HLS fetch failed');
+        }
+        await new Promise((r) => setTimeout(r, 220));
+      }
+      if (!fetched || !fetched.response.ok) {
         res.status(502).end();
         return;
       }
+      const { response, finalUrl } = fetched;
 
       const contentType = (response.headers.get('content-type') || '').toLowerCase();
       const isPlaylist =

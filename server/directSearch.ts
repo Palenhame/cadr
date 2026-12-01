@@ -211,6 +211,136 @@ export async function searchVkVideoDirect(
   return merged;
 }
 
+const RUTUBE_PAYWALL_CHANNEL_RE =
+  /^(?:start|premier|viju|иви|ivi|amediateka|амедиатека|wink|kion|more\.?tv|okko|кинопоиск|rutube\s*[×x]\s*start)$/i;
+
+export function isRutubePaywallChannel(channel?: string): boolean {
+  if (!channel) return false;
+  const clean = channel.trim();
+  if (!clean) return false;
+  return (
+    RUTUBE_PAYWALL_CHANNEL_RE.test(clean) ||
+    /(?:^|\s|[×x|·-])(?:rutube\s*[×x]\s*start|подписка\s+premier|библиотека\s+start)(?=$|\s|[|·-])/i.test(
+      clean,
+    )
+  );
+}
+
+const rutubePlayableCache = new Map<string, { playable: boolean; expiresAt: number }>();
+const RUTUBE_PLAYABLE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * Verifies against Rutube's live /api/play/options/{id}/ endpoint whether a video
+ * actually provides a free playable m3u8 stream (rejecting RUTUBE×START / PREMIER paywalls
+ * and copyright/VPN geo-blocks with detail.type = 'blocking_rule' or 'common_subscription').
+ */
+export async function checkRutubeVideoPlayable(videoId: string): Promise<boolean> {
+  const cleanId = videoId.trim();
+  if (!cleanId) return false;
+  const now = Date.now();
+  const cached = rutubePlayableCache.get(`v:${cleanId}`);
+  if (cached && cached.expiresAt > now) {
+    return cached.playable;
+  }
+
+  try {
+    const { response } = await safeFetch(
+      `https://rutube.ru/api/play/options/${encodeURIComponent(cleanId)}/?format=json&no_404=true&referer=https://rutube.ru`,
+      { timeoutMs: 2400 },
+    );
+    if (!response.ok) {
+      if (response.status === 403 || response.status === 404 || response.status === 410) {
+        rutubePlayableCache.set(`v:${cleanId}`, { playable: false, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+        return false;
+      }
+      return true;
+    }
+    const data = (await response.json()) as {
+      acl_access?: { allowed?: boolean };
+      video_balancer?: { m3u8?: string };
+      detail?: { type?: string; name?: string; product_codes?: unknown[] } | string;
+    };
+
+    if (data.acl_access && data.acl_access.allowed === false) {
+      rutubePlayableCache.set(`v:${cleanId}`, { playable: false, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+      return false;
+    }
+
+    const detailObj =
+      data.detail && typeof data.detail === 'object'
+        ? (data.detail as { type?: string; name?: string; product_codes?: unknown[] })
+        : undefined;
+    const detailType = (detailObj?.type || '').toLowerCase();
+    const detailName = (detailObj?.name || '').toLowerCase();
+    const hasBlockedDetail = Boolean(
+      detailObj &&
+        (/(?:subscription|blocking_rule|block|geo|country|copyright|ban|deleted|not_found|restrict|paid)/i.test(
+          `${detailType} ${detailName}`,
+        ) ||
+          (Array.isArray(detailObj.product_codes) && detailObj.product_codes.length > 0)),
+    );
+
+    const hasStream = Boolean(data.video_balancer?.m3u8 && isSafeHttpUrl(data.video_balancer.m3u8));
+    const playable = hasStream && !hasBlockedDetail;
+    rutubePlayableCache.set(`v:${cleanId}`, { playable, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+    return playable;
+  } catch {
+    // Transient network timeout: don't spuriously drop an otherwise clean video
+    return true;
+  }
+}
+
+/**
+ * Checks the first episode of a Rutube playlist to confirm the playlist is actually playable
+ * (and not copyright/VPN-blocked or locked behind START/PREMIER subscription).
+ */
+export async function checkRutubePlaylistPlayable(playlistId: string): Promise<boolean> {
+  const cleanId = playlistId.trim();
+  if (!cleanId) return false;
+  const now = Date.now();
+  const cached = rutubePlayableCache.get(`p:${cleanId}`);
+  if (cached && cached.expiresAt > now) {
+    return cached.playable;
+  }
+
+  try {
+    const { response } = await safeFetch(
+      `https://rutube.ru/api/playlist/custom/${encodeURIComponent(cleanId)}/videos/?format=json&page=1`,
+      { timeoutMs: 2800 },
+    );
+    if (!response.ok) {
+      if (response.status === 404 || response.status === 403) {
+        rutubePlayableCache.set(`p:${cleanId}`, { playable: false, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+        return false;
+      }
+      return true;
+    }
+    const payload = (await response.json()) as {
+      results?: Array<{
+        id?: string;
+        is_paid?: boolean;
+        is_deleted?: boolean;
+        is_hidden?: boolean;
+        author?: { name?: string };
+      }>;
+    };
+    const first = payload.results?.[0];
+    if (!first?.id) {
+      rutubePlayableCache.set(`p:${cleanId}`, { playable: false, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+      return false;
+    }
+    if (first.is_paid || first.is_deleted || first.is_hidden || isRutubePaywallChannel(first.author?.name)) {
+      rutubePlayableCache.set(`p:${cleanId}`, { playable: false, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+      return false;
+    }
+    const playable = await checkRutubeVideoPlayable(first.id);
+    rutubePlayableCache.set(`p:${cleanId}`, { playable, expiresAt: now + RUTUBE_PLAYABLE_TTL_MS });
+    return playable;
+  } catch {
+    return true;
+  }
+}
+
 async function fetchRutubeOnce(
   query: string,
   limit: number,
@@ -228,11 +358,21 @@ async function fetchRutubeOnce(
       duration?: number;
       author?: { name?: string };
       publication_ts?: string;
+      is_paid?: boolean;
+      is_hidden?: boolean;
+      is_deleted?: boolean;
     }>;
   };
 
   return (payload.results ?? [])
-    .filter((item) => Boolean(item.id || item.video_url))
+    .filter(
+      (item) =>
+        Boolean(item.id || item.video_url) &&
+        !item.is_paid &&
+        !item.is_hidden &&
+        !item.is_deleted &&
+        !isRutubePaywallChannel(item.author?.name),
+    )
     .slice(0, limit)
     .map((item) => {
       const url =
@@ -311,6 +451,34 @@ export async function searchRutubeDirect(
       merged.push(...outcome.value);
     }
   }
+
+  // Verify top unique Rutube hits in parallel so geo-blocked / START / PREMIER paywalled videos are dropped immediately
+  const idsToCheck: string[] = [];
+  const seenIds = new Set<string>();
+  for (const cand of merged) {
+    const m = cand.result.url.match(/\/video\/([a-f0-9]{16,32})/i);
+    if (m?.[1] && !seenIds.has(m[1])) {
+      seenIds.add(m[1]);
+      idsToCheck.push(m[1]);
+      if (idsToCheck.length >= 10) break;
+    }
+  }
+  if (idsToCheck.length > 0) {
+    const blockedIds = new Set<string>();
+    await Promise.all(
+      idsToCheck.map(async (vid) => {
+        const ok = await checkRutubeVideoPlayable(vid);
+        if (!ok) blockedIds.add(vid);
+      }),
+    );
+    if (blockedIds.size > 0) {
+      return merged.filter((cand) => {
+        const m = cand.result.url.match(/\/video\/([a-f0-9]{16,32})/i);
+        return !(m?.[1] && blockedIds.has(m[1]));
+      });
+    }
+  }
+
   return merged;
 }
 
@@ -507,18 +675,38 @@ export async function searchYummyAnimeDirect(
         title?: string;
         anime_url?: string;
         year?: number;
+        anime_status?: { value?: number; title?: string; alias?: string };
         type?: { shortname?: string; alias?: string };
         other_titles?: string[];
         poster?: { big?: string; fullsize?: string; medium?: string };
       }>;
     };
 
+    const isYummyAnnouncement = (status?: { value?: number; title?: string; alias?: string }): boolean => {
+      if (!status) return false;
+      const alias = (status.alias || '').toLowerCase();
+      const title = (status.title || '').toLowerCase();
+      return status.value === 2 || alias === 'announcement' || alias === 'anons' || title.includes('анонс');
+    };
+
+    const currentYear = new Date().getFullYear();
+
+    // Immediately drop announced/unreleased entries (e.g., 2027 Part 2 with status "анонс")
     const items = (payload?.response ?? [])
-      .filter((item) => Boolean(item.anime_url && item.title))
+      .filter((item) => Boolean(item.anime_url && item.title) && !isYummyAnnouncement(item.anime_status))
       .slice(0, limit);
 
-    // Enrich top 5 with exact episode counts & durations in parallel (0 LLM tokens)
-    const detailMap = new Map<number, { episodesCount?: number; perEpisodeSec?: number }>();
+    // Enrich top 5 with exact aired vs planned episode counts & durations in parallel (0 LLM tokens)
+    const detailMap = new Map<
+      number,
+      {
+        episodesAired?: number;
+        episodesTotal?: number;
+        perEpisodeSec?: number;
+        isOngoing?: boolean;
+        unreleased?: boolean;
+      }
+    >();
     await Promise.allSettled(
       items.slice(0, 5).map(async (item) => {
         if (!item.anime_id) return;
@@ -530,25 +718,60 @@ export async function searchYummyAnimeDirect(
         const dJson = (await dRes.json()) as {
           response?: {
             duration?: number;
+            anime_status?: { value?: number; title?: string; alias?: string };
             episodes?: { count?: number; aired?: number };
           };
         };
-        const aired = dJson.response?.episodes?.aired || dJson.response?.episodes?.count;
+        const dStatus = dJson.response?.anime_status;
+        const rawAired =
+          typeof dJson.response?.episodes?.aired === 'number'
+            ? dJson.response.episodes.aired
+            : undefined;
+        const rawCount =
+          typeof dJson.response?.episodes?.count === 'number' && dJson.response.episodes.count > 0
+            ? dJson.response.episodes.count
+            : undefined;
+
+        // Explicitly detect unreleased entries (announcement status OR 0 aired episodes!)
+        if (isYummyAnnouncement(dStatus) || rawAired === 0) {
+          detailMap.set(item.anime_id, { unreleased: true });
+          return;
+        }
+
+        const effectiveAired =
+          typeof rawAired === 'number' && rawAired > 0 ? rawAired : rawCount;
+        const isOngoing =
+          dStatus?.value === 1 ||
+          (dStatus?.alias || '').toLowerCase() === 'ongoing' ||
+          (typeof rawAired === 'number' &&
+            typeof rawCount === 'number' &&
+            rawAired > 0 &&
+            rawAired < rawCount);
         const totalDur = dJson.response?.duration;
         const perEpisodeSec =
           totalDur && totalDur > 60
-            ? aired && aired > 1
-              ? Math.round(totalDur / aired)
+            ? effectiveAired && effectiveAired > 1
+              ? Math.round(totalDur / effectiveAired)
               : totalDur
             : undefined;
         detailMap.set(item.anime_id, {
-          episodesCount: aired && aired > 0 ? aired : undefined,
+          episodesAired: effectiveAired && effectiveAired > 0 ? effectiveAired : undefined,
+          episodesTotal: rawCount,
           perEpisodeSec,
+          isOngoing,
         });
       }),
     );
 
-    return items.map((item) => {
+    const mapped: ScoredCandidate[] = [];
+    for (const item of items) {
+      const detail = item.anime_id ? detailMap.get(item.anime_id) : undefined;
+      if (detail?.unreleased) continue;
+      // Extra guard: if year is strictly in the future and we couldn't verify aired > 0, never show as playable
+      if (typeof item.year === 'number' && item.year > currentYear && !detail?.episodesAired) {
+        continue;
+      }
+
       const rawPoster = item.poster?.fullsize || item.poster?.big || item.poster?.medium;
       const thumbnail = rawPoster
         ? rawPoster.startsWith('//')
@@ -560,18 +783,33 @@ export async function searchYummyAnimeDirect(
         ? item.other_titles.join(' ')
         : undefined;
 
-      const detail = item.anime_id ? detailMap.get(item.anime_id) : undefined;
       const isMovie = item.type?.alias === 'movie';
       const durationSeconds = detail?.perEpisodeSec ?? (isMovie ? 5400 : 1440);
-      const episodesCount = detail?.episodesCount;
+      const episodesAired = detail?.episodesAired;
+      const episodesTotal = detail?.episodesTotal;
+      const isOngoing =
+        Boolean(detail?.isOngoing) ||
+        item.anime_status?.value === 1 ||
+        (item.anime_status?.alias || '').toLowerCase() === 'ongoing';
+      const episodesCount = episodesAired;
+
+      const epsLabel =
+        episodesAired && episodesTotal && episodesAired < episodesTotal
+          ? `${episodesAired} из ${episodesTotal} сер.`
+          : episodesCount && episodesCount > 1
+            ? `${episodesCount} сер.`
+            : isMovie
+              ? 'Фильм'
+              : undefined;
 
       const metaParts = [
         'YummyAnime',
         item.year ? String(item.year) : undefined,
-        episodesCount && episodesCount > 1 ? `${episodesCount} сер.` : isMovie ? 'Фильм' : undefined,
+        epsLabel,
+        isOngoing ? 'онгоинг' : undefined,
       ].filter(Boolean);
 
-      return {
+      mapped.push({
         result: {
           id: `yani_${item.anime_id ?? item.anime_url}`,
           title: item.title!.trim(),
@@ -586,12 +824,16 @@ export async function searchYummyAnimeDirect(
           durationSeconds,
           thumbnail: thumbnail && isSafeHttpUrl(thumbnail) ? thumbnail : undefined,
           episodesCount,
+          episodesAired,
+          episodesTotal,
+          releaseStatus: isOngoing ? 'ongoing' : 'released',
           hasEpisodes: !isMovie && (!episodesCount || episodesCount > 1),
           downloadableHint: 'extractor' as const,
         },
         extraText,
-      };
-    });
+      });
+    }
+    return mapped;
   } catch {
     return [];
   }
@@ -734,9 +976,42 @@ export async function searchDailymotionDirect(
   }
 }
 
+async function fetchAnime365AiredCount(seriesId: number): Promise<number | undefined> {
+  try {
+    const { response } = await safeFetch(
+      `https://smotret-anime.com/api/series/${seriesId}`,
+      { timeoutMs: 3200 },
+    );
+    if (!response.ok) return undefined;
+    const detail = (await response.json()) as {
+      data?: {
+        episodes?: Array<{
+          episodeType?: string;
+          episodeInt?: string;
+          isActive?: number;
+        }>;
+      };
+    };
+    const rawEpisodes = detail.data?.episodes ?? [];
+    // Filter out trailers/previews (episodeType === 'preview') and inactive placeholders
+    const playableTv = rawEpisodes.filter((ep) => {
+      if (ep.isActive === 0) return false;
+      const t = (ep.episodeType || '').toLowerCase();
+      return t !== 'preview' && t !== 'pv' && t !== 'cm';
+    });
+    const tvOnly = playableTv.filter((ep) => {
+      const t = (ep.episodeType || '').toLowerCase();
+      return !t || t === 'tv' || t === 'ova' || t === 'ona' || t === 'movie';
+    });
+    return tvOnly.length > 0 ? tvOnly.length : playableTv.length;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Direct Anime365 (smotret-anime.com) public REST API (0 LLM tokens).
- * Exposes Russian & Romaji titles, exact episode counts, posters, and episode lists.
+ * Exposes Russian & Romaji titles, REAL aired vs planned episode counts, posters, and episode lists.
  */
 export async function searchAnime365Direct(
   catalogQuery: string,
@@ -756,50 +1031,122 @@ export async function searchAnime365Direct(
         year?: number;
         type?: string;
         numberOfEpisodes?: number;
+        isActive?: number;
+        isAiring?: number;
         posterUrl?: string;
         url?: string;
       }>;
     };
 
-    return (payload.data ?? [])
+    const validItems = (payload.data ?? [])
       .filter((item) => Boolean(item.id && (item.titles?.ru || item.titles?.romaji)))
-      .slice(0, limit)
-      .map((item) => {
-        const title = item.titles?.ru?.trim() || item.titles?.romaji?.trim() || 'Аниме';
-        const isMovie = item.type === 'movie';
-        const eps =
-          typeof item.numberOfEpisodes === 'number' && item.numberOfEpisodes > 0
-            ? item.numberOfEpisodes
-            : undefined;
-        const metaParts = [
-          isMovie ? 'Фильм' : item.type?.toUpperCase(),
-          item.year ? String(item.year) : undefined,
-          eps && eps > 1 ? `${eps} сер.` : undefined,
-        ].filter(Boolean);
-        const rawUrl = item.url?.trim() || `https://smotret-anime.com/catalog/anime-${item.id}`;
-        const url = rawUrl.replace('smotret-anime.co/', 'smotret-anime.com/');
-        const extraText = [item.titles?.romaji, item.titles?.en]
-          .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
-          .join(' ');
+      .slice(0, limit);
 
-        return {
-          result: {
-            id: `a365_${item.id}`,
-            title,
-            url,
-            platform: 'anime365' as const,
-            channel: metaParts.length > 0 ? metaParts.join(' · ') : 'Anime365',
-            duration: isMovie ? '~1:35:00' : '~24:00',
-            durationSeconds: isMovie ? 5700 : 1440,
-            thumbnail:
-              item.posterUrl && isSafeHttpUrl(item.posterUrl) ? item.posterUrl : undefined,
-            episodesCount: eps,
-            hasEpisodes: !isMovie && (!eps || eps > 1),
-            downloadableHint: 'extractor' as const,
-          },
-          extraText: extraText || undefined,
-        };
+    // For currently airing or inactive/announced releases, verify real aired episodes via /api/series/{id}
+    // so ongoing seasons show "9 из 12 сер." instead of falsely claiming all 12 episodes exist inside!
+    const currentYear = new Date().getFullYear();
+    const airedMap = new Map<number, number>();
+    const itemsToVerify = validItems
+      .filter(
+        (item) =>
+          item.id &&
+          (item.isAiring === 1 ||
+            item.isActive === 0 ||
+            (typeof item.year === 'number' && item.year >= currentYear)),
+      )
+      .slice(0, 4);
+
+    if (itemsToVerify.length > 0) {
+      const counts = await Promise.all(
+        itemsToVerify.map(async (item) => ({
+          id: item.id!,
+          aired: await fetchAnime365AiredCount(item.id!),
+        })),
+      );
+      for (const entry of counts) {
+        if (typeof entry.aired === 'number') {
+          airedMap.set(entry.id, entry.aired);
+        }
+      }
+    }
+
+    const mapped: ScoredCandidate[] = [];
+    for (const item of validItems) {
+      const title = item.titles?.ru?.trim() || item.titles?.romaji?.trim() || 'Аниме';
+      const isMovie = item.type === 'movie';
+      const plannedEps =
+        typeof item.numberOfEpisodes === 'number' && item.numberOfEpisodes > 0
+          ? item.numberOfEpisodes
+          : undefined;
+      const verifiedAired = item.id ? airedMap.get(item.id) : undefined;
+
+      // Skip unreleased/announced entries that have 0 playable episodes on Anime365
+      if (item.isActive === 0 && (verifiedAired === undefined || verifiedAired === 0)) {
+        continue;
+      }
+      if (verifiedAired === 0 && item.isAiring === 1) {
+        continue;
+      }
+
+      const isOngoing =
+        item.isAiring === 1 ||
+        (typeof verifiedAired === 'number' &&
+          typeof plannedEps === 'number' &&
+          verifiedAired > 0 &&
+          verifiedAired < plannedEps);
+      const effectiveEpisodesCount =
+        typeof verifiedAired === 'number' && verifiedAired > 0
+          ? verifiedAired
+          : plannedEps;
+
+      const epsLabel =
+        isOngoing &&
+        typeof verifiedAired === 'number' &&
+        verifiedAired > 0 &&
+        typeof plannedEps === 'number' &&
+        plannedEps > verifiedAired
+          ? `${verifiedAired} из ${plannedEps} сер. · онгоинг`
+          : effectiveEpisodesCount && effectiveEpisodesCount > 1
+            ? isOngoing
+              ? `${effectiveEpisodesCount} сер. · онгоинг`
+              : `${effectiveEpisodesCount} сер.`
+            : undefined;
+
+      const metaParts = [
+        isMovie ? 'Фильм' : item.type?.toUpperCase(),
+        item.year ? String(item.year) : undefined,
+        epsLabel,
+      ].filter(Boolean);
+      const rawUrl = item.url?.trim() || `https://smotret-anime.com/catalog/anime-${item.id}`;
+      const url = rawUrl.replace('smotret-anime.co/', 'smotret-anime.com/');
+      const extraText = [item.titles?.romaji, item.titles?.en]
+        .filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+        .join(' ');
+
+      mapped.push({
+        result: {
+          id: `a365_${item.id}`,
+          title,
+          url,
+          platform: 'anime365' as const,
+          channel: metaParts.length > 0 ? metaParts.join(' · ') : 'Anime365',
+          duration: isMovie ? '~1:35:00' : '~24:00',
+          durationSeconds: isMovie ? 5700 : 1440,
+          thumbnail:
+            item.posterUrl && isSafeHttpUrl(item.posterUrl) ? item.posterUrl : undefined,
+          episodesCount: effectiveEpisodesCount,
+          episodesAired:
+            typeof verifiedAired === 'number' && verifiedAired > 0 ? verifiedAired : undefined,
+          episodesTotal: plannedEps,
+          releaseStatus: isOngoing ? 'ongoing' : 'released',
+          hasEpisodes: !isMovie && (!effectiveEpisodesCount || effectiveEpisodesCount > 1),
+          downloadableHint: 'extractor' as const,
+        },
+        extraText: extraText || undefined,
       });
+    }
+
+    return mapped;
   } catch {
     return [];
   }

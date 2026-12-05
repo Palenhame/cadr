@@ -10,6 +10,7 @@ import {
   extractVkVideoIds,
   isSafeHttpUrl,
 } from '../src/shared/videoUtils.ts';
+import { searchCatalogMirrors, type CatalogMirrorResult } from './catalogMirrors.ts';
 import { isRutubePaywallChannel, runDirectMultiSearch } from './directSearch.ts';
 import { safeFetch } from './security.ts';
 import type { ExtractedStream } from './videoDownloader.ts';
@@ -34,6 +35,7 @@ export interface FreeMirrorResolution {
   mirrorChannel: string;
   extracted: ExtractedStream;
   replacedReason: string;
+  fallbackEmbedUrl?: string;
 }
 
 interface CachedMirrorEntry {
@@ -41,6 +43,7 @@ interface CachedMirrorEntry {
   mirrorPlatform: VideoPlatform;
   mirrorTitle: string;
   mirrorChannel: string;
+  fallbackEmbedUrl?: string;
   cachedAt: number;
 }
 
@@ -438,16 +441,53 @@ export function scoreMirrorCandidate(
 export async function fetchBlockedSourceMetadata(
   blockedUrl: string,
   signal: AbortSignal,
-): Promise<{ title?: string; durationSeconds?: number }> {
+): Promise<{ title?: string; durationSeconds?: number; thumbnail?: string }> {
   const rutubeId = extractRutubeId(blockedUrl);
   if (!rutubeId) return {};
+
+  // /api/video/{id}/ always exposes real title, duration, and thumbnail even for START/PREMIER paywalled videos,
+  // whereas /api/play/options/{id}/ omits title/duration when returning a subscription stub.
+  try {
+    const { response } = await safeFetch(
+      `https://rutube.ru/api/video/${rutubeId}/?format=json`,
+      { signal, timeoutMs: 6000 },
+    );
+    if (response.ok) {
+      const data = (await response.json()) as {
+        title?: string;
+        duration?: number;
+        thumbnail_url?: string;
+      };
+      const rawDur =
+        typeof data.duration === 'number' && data.duration > 0
+          ? Math.round(data.duration / (data.duration > 100000 ? 1000 : 1))
+          : undefined;
+      if (data.title?.trim()) {
+        return {
+          title: data.title.trim(),
+          durationSeconds: rawDur,
+          thumbnail:
+            data.thumbnail_url && isSafeHttpUrl(data.thumbnail_url)
+              ? data.thumbnail_url
+              : undefined,
+        };
+      }
+    }
+  } catch {
+    // Fall through to play/options fallback
+  }
+
   try {
     const { response } = await safeFetch(
       `https://rutube.ru/api/play/options/${rutubeId}/?format=json&no_404=true&referer=https://rutube.ru`,
       { signal, timeoutMs: 6000 },
     );
     if (!response.ok) return {};
-    const data = (await response.json()) as { title?: string; duration?: number };
+    const data = (await response.json()) as {
+      title?: string;
+      duration?: number;
+      thumbnail_url?: string;
+    };
     const rawDur =
       typeof data.duration === 'number' && data.duration > 0
         ? Math.round(data.duration / (data.duration > 100000 ? 1000 : 1))
@@ -455,6 +495,8 @@ export async function fetchBlockedSourceMetadata(
     return {
       title: data.title?.trim() || undefined,
       durationSeconds: rawDur,
+      thumbnail:
+        data.thumbnail_url && isSafeHttpUrl(data.thumbnail_url) ? data.thumbnail_url : undefined,
     };
   } catch {
     return {};
@@ -464,6 +506,11 @@ export async function fetchBlockedSourceMetadata(
 export interface FindFreeMirrorDeps {
   searchDirect?: (query: string) => Promise<VideoSearchResult[]>;
   searchOpenWeb?: (spec: MirrorSearchSpec) => Promise<VideoSearchResult[]>;
+  searchCatalogMirrors?: (
+    spec: MirrorSearchSpec,
+    quality: VideoQuality,
+    signal: AbortSignal,
+  ) => Promise<CatalogMirrorResult | null>;
   extractStream: (
     url: string,
     quality: VideoQuality,
@@ -472,7 +519,7 @@ export interface FindFreeMirrorDeps {
   fetchMetadata?: (
     url: string,
     signal: AbortSignal,
-  ) => Promise<{ title?: string; durationSeconds?: number }>;
+  ) => Promise<{ title?: string; durationSeconds?: number; thumbnail?: string }>;
   bypassCache?: boolean;
 }
 
@@ -499,6 +546,7 @@ export async function findFreePlayableMirror(params: {
           mirrorTitle: extracted.title || cached.mirrorTitle,
           mirrorChannel: extracted.channel || cached.mirrorChannel,
           extracted,
+          fallbackEmbedUrl: cached.fallbackEmbedUrl,
           replacedReason:
             'Исходный источник ограничен (подписка / правообладатель) — автоматически подключён бесплатный источник без рекламы',
         };
@@ -545,11 +593,51 @@ export async function findFreePlayableMirror(params: {
       return res.candidates;
     });
 
-  // Run direct platform search + open web search in parallel
+  const searchCatalogFn =
+    deps.searchCatalogMirrors ??
+    (deps.searchDirect || deps.searchOpenWeb
+      ? async () => null
+      : (s: MirrorSearchSpec, q: VideoQuality, sig: AbortSignal) =>
+          searchCatalogMirrors(s, q, sig));
+
+  // Start Russian catalog mirrors (Kinogo/Datavex HLS + Kinovibe MP4) and direct multi-platform search
+  // in parallel. Await catalog mirrors first so exact-episode verified streams start in ~1-2 seconds
+  // without waiting on slow open-web search-engine timeouts.
+  const catalogPromise = searchCatalogFn(spec, requestedQuality, signal).catch(() => null);
+  const directPromise = Promise.all(
+    spec.directQueries.slice(0, 2).map((q) => searchDirectFn(q).catch(() => [] as VideoSearchResult[])),
+  );
+
+  const catalogMirror = await catalogPromise;
+  if (signal.aborted) return null;
+
+  // Prefer verified exact-episode Russian catalog mirror (direct HLS/MP4, Russian dubbing, zero paywall)
+  if (catalogMirror && isSafeHttpUrl(catalogMirror.extracted.streamUrl)) {
+    const mirrorPlatform = detectPlatform(catalogMirror.mirrorUrl);
+    if (!deps.bypassCache) {
+      resolvedMirrorCache.set(cacheKey, {
+        mirrorUrl: catalogMirror.mirrorUrl,
+        mirrorPlatform,
+        mirrorTitle: catalogMirror.mirrorTitle,
+        mirrorChannel: catalogMirror.mirrorChannel,
+        fallbackEmbedUrl: catalogMirror.fallbackEmbedUrl,
+        cachedAt: Date.now(),
+      });
+    }
+    return {
+      mirrorUrl: catalogMirror.mirrorUrl,
+      mirrorPlatform,
+      mirrorTitle: catalogMirror.mirrorTitle,
+      mirrorChannel: catalogMirror.mirrorChannel,
+      extracted: catalogMirror.extracted,
+      fallbackEmbedUrl: catalogMirror.fallbackEmbedUrl,
+      replacedReason:
+        'Исходный источник ограничен (подписка / правообладатель) — автоматически подключён бесплатный источник без рекламы',
+    };
+  }
+
   const [directBatches, webCandidates] = await Promise.all([
-    Promise.all(
-      spec.directQueries.slice(0, 2).map((q) => searchDirectFn(q).catch(() => [] as VideoSearchResult[])),
-    ),
+    directPromise,
     searchOpenWebFn(spec).catch(() => [] as VideoSearchResult[]),
   ]);
 

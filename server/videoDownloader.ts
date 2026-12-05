@@ -40,6 +40,12 @@ import {
   type ParsedStreamVariant,
 } from '../src/shared/streamQuality.ts';
 import {
+  extractDatavexStreamByUrl,
+  extractKinovibeStreamByUrl,
+  isDatavexEmbedUrl,
+  isKinovibeUrl,
+} from './catalogMirrors.ts';
+import {
   searchAnilibriaDirect,
   searchAnimeVostDirect,
   searchRutubeDirect,
@@ -172,7 +178,7 @@ function targetHeightForQuality(quality: VideoQuality): number {
   return targetHeightForVideoQuality(quality);
 }
 
-async function resolveHlsVariants(
+export async function resolveHlsVariants(
   masterUrl: string,
   quality: VideoQuality,
   signal: AbortSignal,
@@ -190,11 +196,33 @@ async function resolveHlsVariants(
     });
     if (!response.ok) return { streamUrl: masterUrl, variants: [] };
     const text = await response.text();
-    const variants = parseHlsMasterVariants(text, finalUrl || masterUrl);
+    const resolvedMasterUrl = finalUrl || masterUrl;
+    const variants = parseHlsMasterVariants(text, resolvedMasterUrl);
     if (variants.length === 0) {
-      return { streamUrl: masterUrl, variants: [] };
+      return { streamUrl: resolvedMasterUrl, variants: [] };
     }
     const chosen = selectStreamVariantForQuality(variants, quality) ?? variants[0];
+
+    // CRITICAL: When an HLS master manifest declares separate audio tracks (#EXT-X-MEDIA:TYPE=AUDIO),
+    // pointing directly at a single video variant sub-playlist strips the audio track.
+    // Keep the master manifest URL intact so hls.js and ffmpeg mux both video and Russian audio.
+    const hasSeparateAudioTracks = /#EXT-X-MEDIA:[^\r\n]*TYPE=AUDIO/i.test(text);
+    if (hasSeparateAudioTracks) {
+      return {
+        streamUrl: resolvedMasterUrl,
+        selectedHeight: chosen.height,
+        variants: [
+          {
+            id: `${chosen.height}p`,
+            label: formatResolutionHeight(chosen.height),
+            height: chosen.height,
+            streamUrl: resolvedMasterUrl,
+            kind: 'hls',
+          },
+        ],
+      };
+    }
+
     return {
       streamUrl: chosen.streamUrl,
       selectedHeight: chosen.height,
@@ -278,7 +306,7 @@ async function extractRutubeStream(
     duration?: number;
     thumbnail_url?: string;
     author?: { name?: string };
-    video_balancer?: { m3u8?: string };
+    video_balancer?: { m3u8?: string; default?: string };
     detail?: unknown;
     acl_access?: { allowed?: boolean; err_code?: string };
   };
@@ -290,7 +318,7 @@ async function extractRutubeStream(
     );
   }
 
-  const m3u8 = data.video_balancer?.m3u8;
+  const m3u8 = data.video_balancer?.m3u8 || data.video_balancer?.default;
   if (!m3u8 || !isSafeHttpUrl(m3u8)) {
     throw new Error(
       formatRutubeDetailMessage(data.detail) ||
@@ -2604,6 +2632,12 @@ export async function extractStreamForUrl(
   }
   if (platform === 'archive') {
     return extractArchiveOrgStream(url, quality, signal);
+  }
+  if (isDatavexEmbedUrl(url)) {
+    return extractDatavexStreamByUrl(url, quality, signal);
+  }
+  if (isKinovibeUrl(url)) {
+    return extractKinovibeStreamByUrl(url, quality, signal);
   }
   return extractGenericStream(url, quality, signal);
 }

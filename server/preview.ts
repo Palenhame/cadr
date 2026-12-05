@@ -14,7 +14,11 @@ import {
   isSafeHttpUrl,
 } from '../src/shared/videoUtils.ts';
 import { fetchReleaseEpisodes } from './episodes.ts';
-import { findFreePlayableMirror, isPaywallOrBlockedError } from './freeMirror.ts';
+import {
+  fetchBlockedSourceMetadata,
+  findFreePlayableMirror,
+  isPaywallOrBlockedError,
+} from './freeMirror.ts';
 import { assertSafeExternalUrl } from './security.ts';
 import { fetchAndSmartParsePage } from './smartWebParser.ts';
 import { extractStreamForUrl, type ExtractedStream } from './videoDownloader.ts';
@@ -335,9 +339,9 @@ export async function resolvePreviewSession(
 
     const errText = cleanErrorMessage(directErr);
 
-    // Tier 1.5: Automatic Free Playable Mirror Fallback when source requires paid subscription
-    // (Rutube START/PREMIER) or is blocked by copyright / VPN / region rules!
-    if (isPaywallOrBlockedError(errText)) {
+    // Tier 1.5: Automatic Free Playable Mirror Fallback for ANY Rutube extraction failure
+    // (subscription paywall, copyright, region/geo-block, CDN restriction) or blocked non-Rutube source.
+    if (platform === 'rutube' || isPaywallOrBlockedError(errText)) {
       try {
         const mirror = await findFreePlayableMirror({
           blockedUrl: targetUrl,
@@ -355,7 +359,7 @@ export async function resolvePreviewSession(
             extracted: mirror.extracted,
             targetUrl: mirror.mirrorUrl,
             platform: mirror.mirrorPlatform,
-            embedUrl: buildPlatformEmbedUrl(mirror.mirrorUrl),
+            embedUrl: mirror.fallbackEmbedUrl || buildPlatformEmbedUrl(mirror.mirrorUrl),
             fallbackTitle: fallbackTitle || mirror.mirrorTitle,
             fallbackDuration: mirror.extracted.durationSeconds ?? fallbackDuration,
             fallbackThumb: mirror.extracted.thumbnail || fallbackThumb,
@@ -364,7 +368,7 @@ export async function resolvePreviewSession(
           });
         }
       } catch {
-        // Proceed to standard error handling if mirror search fails
+        // Proceed to embed fallback if mirror search fails
       }
     }
 
@@ -383,16 +387,19 @@ export async function resolvePreviewSession(
       }
     }
 
-    if (
-      platform === 'rutube' &&
-      /подписк|оформить\s+можно\s+на\s+сайте|правообладател|блокир|blocking_rule|subscription|регион|ограничен|drm/i.test(
-        errText,
-      )
-    ) {
-      throw new Error(errText);
-    }
-
+    // Tier 3: Seamless browser-side platform embed fallback (ensures geo-blocked or exclusive
+    // Rutube videos still open and play in the user's browser instead of showing a dead error screen)
     if (embedUrl && isSafeHttpUrl(embedUrl)) {
+      if (platform === 'rutube' && (!fallbackTitle || !fallbackDuration || !fallbackThumb)) {
+        try {
+          const meta = await fetchBlockedSourceMetadata(targetUrl, signal);
+          if (!fallbackTitle && meta.title) fallbackTitle = meta.title;
+          if (!fallbackDuration && meta.durationSeconds) fallbackDuration = meta.durationSeconds;
+          if (!fallbackThumb && meta.thumbnail) fallbackThumb = meta.thumbnail;
+        } catch {
+          // Non-fatal metadata enrichment
+        }
+      }
       const token = crypto.randomBytes(16).toString('hex');
       return {
         token,

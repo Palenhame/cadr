@@ -19,8 +19,14 @@ import {
   findFreePlayableMirror,
   isPaywallOrBlockedError,
 } from './freeMirror.ts';
-import { assertSafeExternalUrl } from './security.ts';
+import { assertSafeExternalUrl, safeFetch } from './security.ts';
 import { fetchAndSmartParsePage } from './smartWebParser.ts';
+import {
+  extractHlsWarmupTargets,
+  REMOTE_INITIAL_PROBE_BYTES,
+  WarmMediaCache,
+  type WarmCacheEntry,
+} from './streamFastStart.ts';
 import { extractStreamForUrl, type ExtractedStream } from './videoDownloader.ts';
 
 export interface PreviewSessionVariant {
@@ -39,12 +45,228 @@ export interface PreviewSession {
   kind: 'mp4' | 'hls';
   referer?: string;
   variants?: Record<string, PreviewSessionVariant>;
+  prefetchedManifestText?: string;
+  prefetchedManifestUrl?: string;
   createdAt: number;
 }
 
 const PREVIEW_TTL_MS = 20 * 60 * 1000;
 const MAX_PREVIEW_SESSIONS = 150;
+const RESOLVED_CACHE_TTL_MS = 4 * 60 * 1000;
+const MAX_RESOLVED_CACHE_ENTRIES = 80;
+const MAX_CONCURRENT_PREFETCHES = 2;
+
 const sessions = new Map<string, PreviewSession>();
+const resolvedPreviewCache = new Map<string, { info: PreviewInfo; cachedAt: number }>();
+const inFlightResolutions = new Map<string, Promise<PreviewInfo>>();
+const warmMediaCache = new WarmMediaCache({
+  maxTotalBytes: 28 * 1024 * 1024,
+  maxEntryBytes: 4 * 1024 * 1024,
+  ttlMs: 90_000,
+});
+let activeBackgroundPrefetches = 0;
+
+function buildResolvedCacheKey(rawUrl: string, quality: VideoQuality): string {
+  return `${rawUrl.trim().toLowerCase()}|${quality}`;
+}
+
+export function buildWarmUrlKey(token: string, targetUrl: string): string {
+  return `${token}:u:${targetUrl}`;
+}
+
+export function buildMp4HeadCacheKey(token: string, streamUrl: string): string {
+  return `${token}:mp4head:${streamUrl}`;
+}
+
+export async function getWarmPreviewEntry(
+  token: string,
+  cacheKey: string,
+): Promise<WarmCacheEntry | null> {
+  if (!getPreviewSession(token)) return null;
+  return warmMediaCache.getOrAwaitInflight(cacheKey);
+}
+
+export function setWarmPreviewEntry(
+  cacheKey: string,
+  entry: Omit<WarmCacheEntry, 'storedAt'>,
+): void {
+  warmMediaCache.set(cacheKey, entry);
+}
+
+async function fetchIntoWarmCache(
+  token: string,
+  targetUrl: string,
+  referer: string | undefined,
+  signal: AbortSignal,
+  maxBytes = 4 * 1024 * 1024,
+): Promise<WarmCacheEntry | null> {
+  const key = buildWarmUrlKey(token, targetUrl);
+  return warmMediaCache.getOrLoad(key, async () => {
+    await assertSafeExternalUrl(targetUrl);
+    const { response, finalUrl } = await safeFetch(targetUrl, {
+      signal,
+      timeoutMs: 9000,
+      headers: referer ? { Referer: referer } : undefined,
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const lenHeader = response.headers.get('content-length');
+    if (lenHeader && Number(lenHeader) > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const buf = Buffer.from(await response.arrayBuffer());
+    if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
+      return null;
+    }
+    return {
+      body: buf,
+      contentType: response.headers.get('content-type') || 'application/octet-stream',
+      finalUrl,
+      status: response.status,
+    };
+  });
+}
+
+/**
+ * Fire-and-forget server-side warm-up for a resolved preview session.
+ * Prefetches the initial HLS playlist + first segment(s) (or target resume segment)
+ * or initial 256 KiB MP4 header probe into RAM while the browser initializes the player.
+ */
+export function warmPreviewSession(session: PreviewSession, startSeconds = 0): void {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 11_000);
+
+  void (async () => {
+    try {
+      if (session.kind === 'mp4') {
+        const key = buildMp4HeadCacheKey(session.token, session.streamUrl);
+        await warmMediaCache.getOrLoad(key, async () => {
+          await assertSafeExternalUrl(session.streamUrl);
+          const headers: Record<string, string> = {
+            Range: `bytes=0-${REMOTE_INITIAL_PROBE_BYTES - 1}`,
+          };
+          if (session.referer) headers.Referer = session.referer;
+          const { response, finalUrl } = await safeFetch(session.streamUrl, {
+            signal: controller.signal,
+            timeoutMs: 8000,
+            headers,
+          });
+          if (!response.ok && response.status !== 206) {
+            await response.body?.cancel().catch(() => {});
+            return null;
+          }
+          const lenHeader = response.headers.get('content-length');
+          if (lenHeader && Number(lenHeader) > REMOTE_INITIAL_PROBE_BYTES + 64 * 1024) {
+            await response.body?.cancel().catch(() => {});
+            return null;
+          }
+          const buf = Buffer.from(await response.arrayBuffer());
+          if (buf.byteLength === 0 || buf.byteLength > REMOTE_INITIAL_PROBE_BYTES + 64 * 1024) {
+            return null;
+          }
+          return {
+            body: buf,
+            contentType: response.headers.get('content-type') || 'video/mp4',
+            finalUrl,
+            status: response.status === 206 ? 206 : 200,
+            contentRange: response.headers.get('content-range') || undefined,
+          };
+        });
+        return;
+      }
+
+      // HLS warm-up: seed or fetch primary playlist, then prefetch sub-playlist + first segment(s)
+      let manifestText = session.prefetchedManifestText;
+      let manifestFinalUrl = session.prefetchedManifestUrl || session.streamUrl;
+
+      if (manifestText && manifestText.includes('#EXTM3U')) {
+        warmMediaCache.set(buildWarmUrlKey(session.token, session.streamUrl), {
+          body: Buffer.from(manifestText, 'utf8'),
+          contentType: 'application/vnd.apple.mpegurl; charset=utf-8',
+          finalUrl: manifestFinalUrl,
+          status: 200,
+        });
+      } else {
+        const entry = await fetchIntoWarmCache(
+          session.token,
+          session.streamUrl,
+          session.referer,
+          controller.signal,
+          2 * 1024 * 1024,
+        );
+        if (!entry) return;
+        const text = entry.body.toString('utf8');
+        if (!text.includes('#EXTM3U')) return;
+        manifestText = text;
+        manifestFinalUrl = entry.finalUrl || session.streamUrl;
+      }
+
+      const targets = extractHlsWarmupTargets(manifestText, manifestFinalUrl, startSeconds);
+
+      if (targets.kind === 'master') {
+        const primaryVariantUrl = targets.variantPlaylistUrls[0];
+        const secondaryVariantUrl = targets.variantPlaylistUrls[1];
+
+        const [primaryVarEntry, audioEntry] = await Promise.all([
+          primaryVariantUrl
+            ? fetchIntoWarmCache(session.token, primaryVariantUrl, session.referer, controller.signal, 2 * 1024 * 1024)
+            : Promise.resolve(null),
+          targets.audioPlaylistUrl
+            ? fetchIntoWarmCache(session.token, targets.audioPlaylistUrl, session.referer, controller.signal, 2 * 1024 * 1024)
+            : Promise.resolve(null),
+          secondaryVariantUrl
+            ? fetchIntoWarmCache(session.token, secondaryVariantUrl, session.referer, controller.signal, 2 * 1024 * 1024)
+            : Promise.resolve(null),
+        ]);
+
+        const segTasks: Promise<unknown>[] = [];
+        if (primaryVarEntry) {
+          const varTargets = extractHlsWarmupTargets(
+            primaryVarEntry.body.toString('utf8'),
+            primaryVarEntry.finalUrl,
+            startSeconds,
+          );
+          if (varTargets.initSegmentUrl) {
+            segTasks.push(fetchIntoWarmCache(session.token, varTargets.initSegmentUrl, session.referer, controller.signal));
+          }
+          if (varTargets.segmentUrls[0]) {
+            segTasks.push(fetchIntoWarmCache(session.token, varTargets.segmentUrls[0], session.referer, controller.signal));
+          }
+        }
+        if (audioEntry) {
+          const audTargets = extractHlsWarmupTargets(
+            audioEntry.body.toString('utf8'),
+            audioEntry.finalUrl,
+            startSeconds,
+          );
+          if (audTargets.initSegmentUrl) {
+            segTasks.push(fetchIntoWarmCache(session.token, audTargets.initSegmentUrl, session.referer, controller.signal));
+          }
+          if (audTargets.segmentUrls[0]) {
+            segTasks.push(fetchIntoWarmCache(session.token, audTargets.segmentUrls[0], session.referer, controller.signal));
+          }
+        }
+        await Promise.allSettled(segTasks);
+      } else {
+        const segTasks: Promise<unknown>[] = [];
+        if (targets.initSegmentUrl) {
+          segTasks.push(fetchIntoWarmCache(session.token, targets.initSegmentUrl, session.referer, controller.signal));
+        }
+        for (const segUrl of targets.segmentUrls.slice(0, 2)) {
+          segTasks.push(fetchIntoWarmCache(session.token, segUrl, session.referer, controller.signal));
+        }
+        await Promise.allSettled(segTasks);
+      }
+    } catch {
+      // Non-fatal background warm-up
+    } finally {
+      clearTimeout(timer);
+    }
+  })();
+}
 
 function pruneExpiredSessions(): void {
   const now = Date.now();
@@ -247,15 +469,18 @@ function buildPreviewInfoFromExtracted(params: {
     ? sessionVariants[activeVariant.id]?.fallbackStreamUrls
     : undefined;
 
-  sessions.set(token, {
+  const session: PreviewSession = {
     token,
     streamUrl: extracted.streamUrl,
     fallbackStreamUrls: activeFallbackUrls,
     kind: extracted.kind,
     referer: extracted.referer,
     variants: Object.keys(sessionVariants).length > 0 ? sessionVariants : undefined,
+    prefetchedManifestText: extracted.prefetchedManifestText,
+    prefetchedManifestUrl: extracted.prefetchedManifestUrl,
     createdAt: Date.now(),
-  });
+  };
+  sessions.set(token, session);
 
   const activeQualityId = activeVariant?.id ?? fallbackQualityId;
   const activeQualityHeight = activeVariant?.height ?? extracted.selectedHeight;
@@ -281,15 +506,162 @@ function buildPreviewInfoFromExtracted(params: {
   };
 }
 
+function pruneResolvedPreviewCache(): void {
+  const now = Date.now();
+  for (const [k, entry] of resolvedPreviewCache.entries()) {
+    if (now - entry.cachedAt > RESOLVED_CACHE_TTL_MS || !getPreviewSession(entry.info.token)) {
+      resolvedPreviewCache.delete(k);
+    }
+  }
+  while (resolvedPreviewCache.size > MAX_RESOLVED_CACHE_ENTRIES) {
+    const oldest = resolvedPreviewCache.keys().next().value;
+    if (!oldest) break;
+    resolvedPreviewCache.delete(oldest);
+  }
+}
+
+export function prefetchPreviewSession(
+  rawUrl: string,
+  requestedQuality: VideoQuality = 'best',
+  hints?: { title?: string; durationSeconds?: number; startSeconds?: number },
+): boolean {
+  const cacheKey = buildResolvedCacheKey(rawUrl, requestedQuality);
+  const cached = resolvedPreviewCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt <= RESOLVED_CACHE_TTL_MS) {
+    const existingSession = getPreviewSession(cached.info.token);
+    if (existingSession) {
+      warmPreviewSession(existingSession, hints?.startSeconds ?? 0);
+      return true;
+    }
+  }
+  if (inFlightResolutions.has(cacheKey) || activeBackgroundPrefetches >= MAX_CONCURRENT_PREFETCHES) {
+    return false;
+  }
+
+  activeBackgroundPrefetches += 1;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 14_000);
+
+  void resolvePreviewSession(rawUrl, controller.signal, requestedQuality, hints)
+    .catch(() => {
+      // Silent background prefetch failure
+    })
+    .finally(() => {
+      clearTimeout(timer);
+      activeBackgroundPrefetches = Math.max(0, activeBackgroundPrefetches - 1);
+    });
+
+  return true;
+}
+
 export async function resolvePreviewSession(
   rawUrl: string,
   signal: AbortSignal,
   requestedQuality: VideoQuality = 'best',
-  hints?: { title?: string; durationSeconds?: number },
+  hints?: { title?: string; durationSeconds?: number; startSeconds?: number },
 ): Promise<PreviewInfo> {
   await assertSafeExternalUrl(rawUrl);
   pruneExpiredSessions();
+  pruneResolvedPreviewCache();
 
+  const startSeconds =
+    typeof hints?.startSeconds === 'number' && Number.isFinite(hints.startSeconds) && hints.startSeconds > 0
+      ? Math.floor(hints.startSeconds)
+      : 0;
+  const cacheKey = buildResolvedCacheKey(rawUrl, requestedQuality);
+
+  // Instant hit from warm session cache (e.g. after hover prefetch or repeat open)
+  const cached = resolvedPreviewCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt <= RESOLVED_CACHE_TTL_MS) {
+    const liveSession = getPreviewSession(cached.info.token);
+    if (liveSession) {
+      liveSession.createdAt = Date.now();
+      warmPreviewSession(liveSession, startSeconds);
+      return cached.info;
+    }
+    resolvedPreviewCache.delete(cacheKey);
+  }
+
+  // Coalesce concurrent requests (e.g. hover prefetch + click arriving 150ms later)
+  const existingInFlight = inFlightResolutions.get(cacheKey);
+  if (existingInFlight) {
+    const info = await new Promise<PreviewInfo>((resolve, reject) => {
+      if (signal.aborted) {
+        reject(new Error('Запрос отменён'));
+        return;
+      }
+      const onAbort = () => reject(new Error('Запрос отменён'));
+      signal.addEventListener('abort', onAbort, { once: true });
+      existingInFlight.then(
+        (val) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(val);
+        },
+        (err) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(err);
+        },
+      );
+    });
+    const liveSession = getPreviewSession(info.token);
+    if (liveSession && startSeconds > 0) {
+      warmPreviewSession(liveSession, startSeconds);
+    }
+    return info;
+  }
+
+  const sharedController = new AbortController();
+  const sharedTimer = setTimeout(() => sharedController.abort(), 22_000);
+
+  const workPromise = resolvePreviewSessionUncached(
+    rawUrl,
+    sharedController.signal,
+    requestedQuality,
+    hints,
+  )
+    .then((info) => {
+      if (info.kind === 'hls' || info.kind === 'mp4') {
+        resolvedPreviewCache.set(cacheKey, { info, cachedAt: Date.now() });
+        const liveSession = getPreviewSession(info.token);
+        if (liveSession) {
+          warmPreviewSession(liveSession, startSeconds);
+        }
+      }
+      return info;
+    })
+    .finally(() => {
+      clearTimeout(sharedTimer);
+      inFlightResolutions.delete(cacheKey);
+    });
+
+  inFlightResolutions.set(cacheKey, workPromise);
+
+  return new Promise<PreviewInfo>((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error('Запрос отменён'));
+      return;
+    }
+    const onAbort = () => reject(new Error('Запрос отменён'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    workPromise.then(
+      (val) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function resolvePreviewSessionUncached(
+  rawUrl: string,
+  signal: AbortSignal,
+  requestedQuality: VideoQuality = 'best',
+  hints?: { title?: string; durationSeconds?: number; startSeconds?: number },
+): Promise<PreviewInfo> {
   // If the user previewed a Rutube playlist directly, unwrap Episode 1 so playback starts immediately
   let targetUrl = rawUrl;
   let fallbackTitle: string | undefined = hints?.title?.trim() || undefined;

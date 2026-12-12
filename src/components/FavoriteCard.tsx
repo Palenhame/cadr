@@ -14,6 +14,7 @@ import {
   platformLabel,
 } from '../shared/videoUtils';
 import { searchResultFromFavorite } from '../shared/favorites';
+import { apiPrefetchPreview } from '../lib/api';
 import { platformAccentClass } from '../lib/covers';
 import { VideoThumbnail } from './VideoThumbnail';
 
@@ -92,15 +93,35 @@ export function FavoriteCard({
     return 'Смотреть';
   })();
 
+  const triggerPrefetch = () => {
+    if (savedVideo && !isSeries) return;
+    if (watchEntry) {
+      apiPrefetchPreview(watchEntry.activeUrl, quality, {
+        title: watchEntry.activeTitle || watchEntry.title,
+        durationSeconds: watchEntry.durationSeconds,
+        startSeconds: watchEntry.watchedSeconds > 5 ? watchEntry.watchedSeconds : undefined,
+      });
+      return;
+    }
+    if (!isSeries) {
+      apiPrefetchPreview(item.url, quality, {
+        title: item.title,
+        durationSeconds: item.durationSeconds,
+      });
+    }
+  };
+
   return (
     <article
       data-testid={`favorite-card-${item.id}`}
+      onPointerEnter={triggerPrefetch}
       className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-slate-700"
     >
       <div className="relative">
         <button
           type="button"
           onClick={handlePrimaryWatch}
+          onFocus={triggerPrefetch}
           aria-label={`${primaryLabel} «${item.title}»`}
           className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
         >

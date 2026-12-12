@@ -49,7 +49,8 @@ import {
   formatResolutionHeight,
   heightToVideoQualityPreset,
 } from '../shared/streamQuality';
-import { apiFetchEpisodes, apiResolvePreview } from '../lib/api';
+import { buildFastStartHlsConfig, pickFastStartLevel } from '../shared/hlsFastStart';
+import { apiFetchEpisodes, apiPrefetchPreview, apiResolvePreview } from '../lib/api';
 
 const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;
 
@@ -107,6 +108,7 @@ export function VideoPreviewModal({
     height: number;
   } | null>(null);
   const [isLoading, setIsLoading] = useState(false);
+  const [isVideoBuffering, setIsVideoBuffering] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [useEmbedFallback, setUseEmbedFallback] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -359,6 +361,7 @@ export function VideoPreviewModal({
     apiResolvePreview(video.url, controller.signal, quality, {
       title: video.title,
       durationSeconds: video.durationSeconds,
+      startSeconds: resumeTargetSeconds >= 5 ? resumeTargetSeconds : undefined,
     })
       .then((info) => {
         if (!controller.signal.aborted) {
@@ -423,8 +426,10 @@ export function VideoPreviewModal({
     }
 
     setActualResolution(null);
+    setIsVideoBuffering(true);
 
     const triggerFallbackOrError = (message: string) => {
+      setIsVideoBuffering(false);
       if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
         setUseEmbedFallback(true);
         setError(null);
@@ -433,18 +438,29 @@ export function VideoPreviewModal({
       }
     };
 
-    const seekAndPlay = () => {
+    const pendingSwitch = pendingQualitySwitchRef.current;
+    const knownDur = preview.durationSeconds || durationSec || video?.durationSeconds || 0;
+    const initialResumeStart =
+      pendingSwitch && pendingSwitch.time > 0.5
+        ? pendingSwitch.time
+        : !hasAppliedResumeRef.current &&
+            resumeTargetSeconds >= 5 &&
+            (!knownDur || resumeTargetSeconds < knownDur - 12)
+          ? resumeTargetSeconds
+          : 0;
+
+    const seekAndPlay = (hlsHandledStart = false) => {
       el.playbackRate = playbackSpeed;
-      const pendingSwitch = pendingQualitySwitchRef.current;
-      if (pendingSwitch) {
-        if (pendingSwitch.time > 0.5) {
+      const activePendingSwitch = pendingQualitySwitchRef.current;
+      if (activePendingSwitch) {
+        if (!hlsHandledStart && activePendingSwitch.time > 0.5) {
           try {
-            el.currentTime = pendingSwitch.time;
+            el.currentTime = activePendingSwitch.time;
           } catch {
             // Will retry on loadedmetadata
           }
         }
-        if (pendingSwitch.wasPlaying) {
+        if (activePendingSwitch.wasPlaying) {
           void el.play().catch(() => {});
         }
         return;
@@ -453,12 +469,14 @@ export function VideoPreviewModal({
       if (!hasAppliedResumeRef.current && resumeTargetSeconds >= 5) {
         const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
         if (!dur || resumeTargetSeconds < dur - 12) {
-          try {
-            el.currentTime = resumeTargetSeconds;
-            setResumedFromSec(resumeTargetSeconds);
-          } catch {
-            // Seek will retry on loadedmetadata
+          if (!hlsHandledStart) {
+            try {
+              el.currentTime = resumeTargetSeconds;
+            } catch {
+              // Seek will retry on loadedmetadata
+            }
           }
+          setResumedFromSec(resumeTargetSeconds);
         }
         hasAppliedResumeRef.current = true;
       }
@@ -467,22 +485,20 @@ export function VideoPreviewModal({
 
     if (activeMediaKind === 'hls') {
       if (Hls.isSupported()) {
-        const hls = new Hls({
-          enableWorker: true,
-          lowLatencyMode: false,
-          maxBufferLength: 20,
-          capLevelToPlayerSize: false,
-          startLevel: -1,
-        });
+        const hlsConfig = buildFastStartHlsConfig(initialResumeStart);
+        const hls = new Hls(hlsConfig);
         hlsRef.current = hls;
         hls.loadSource(activeMediaUrl);
         hls.attachMedia(el);
         hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-          // If a raw master manifest is loaded, default immediately to its highest level
+          // Fast-start on multi-bitrate master playlists: fetch tiny initial segment first,
+          // then immediately ramp to maximum HD quality on segment #2+ for minimal TTFF.
           if (data.levels && data.levels.length > 1) {
-            hls.currentLevel = data.levels.length - 1;
+            const plan = pickFastStartLevel(data.levels);
+            hls.startLevel = plan.initialLevel;
+            hls.nextLevel = plan.targetMaxLevel;
           }
-          seekAndPlay();
+          seekAndPlay(hlsConfig.startPosition > 0);
         });
         let networkRecoveryAttempts = 0;
         let mediaRecoveryAttempts = 0;
@@ -503,13 +519,13 @@ export function VideoPreviewModal({
         });
       } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
         el.src = activeMediaUrl;
-        seekAndPlay();
+        seekAndPlay(false);
       } else {
         triggerFallbackOrError('Ваш браузер не поддерживает воспроизведение HLS');
       }
     } else {
       el.src = activeMediaUrl;
-      seekAndPlay();
+      seekAndPlay(false);
     }
 
     return () => {
@@ -517,6 +533,7 @@ export function VideoPreviewModal({
         hlsRef.current.destroy();
         hlsRef.current = null;
       }
+      setIsVideoBuffering(false);
       el.pause();
       el.removeAttribute('src');
       el.load();
@@ -928,6 +945,11 @@ export function VideoPreviewModal({
                   controls
                   playsInline
                   preload="auto"
+                  poster={preview?.thumbnail || video.thumbnail || undefined}
+                  onLoadedData={() => setIsVideoBuffering(false)}
+                  onCanPlay={() => setIsVideoBuffering(false)}
+                  onPlaying={() => setIsVideoBuffering(false)}
+                  onWaiting={() => setIsVideoBuffering(true)}
                   onLoadedMetadata={(e) => {
                     const el = e.currentTarget;
                     if (el.videoWidth > 0 && el.videoHeight > 0) {
@@ -980,6 +1002,12 @@ export function VideoPreviewModal({
                     setCurrentTimeSec(Math.floor(cur));
                     persistProgress(cur, dur);
                     if (neighbors.next && dur >= 60 && dur - cur <= 25) {
+                      if (!showNextPrompt) {
+                        apiPrefetchPreview(neighbors.next.downloadUrl, quality, {
+                          title: neighbors.next.title,
+                          durationSeconds: neighbors.next.durationSeconds,
+                        });
+                      }
                       setShowNextPrompt(true);
                     } else if (showNextPrompt && dur - cur > 30) {
                       setShowNextPrompt(false);
@@ -1007,6 +1035,7 @@ export function VideoPreviewModal({
                   onError={(e) => {
                     const el = e.currentTarget;
                     if (!el.getAttribute('src') && !hlsRef.current) return;
+                    setIsVideoBuffering(false);
                     if (preview) {
                       if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
                         setUseEmbedFallback(true);
@@ -1018,6 +1047,18 @@ export function VideoPreviewModal({
                   }}
                   className="h-full w-full object-contain"
                 />
+
+                {isVideoBuffering && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35"
+                  >
+                    <div className="flex items-center gap-2 rounded-full bg-zinc-950/85 px-3.5 py-2 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-xs">
+                      <Loader2 className="h-4 w-4 animate-spin text-[#2563EB]" />
+                      <span>Загружаем первые кадры…</span>
+                    </div>
+                  </div>
+                )}
 
                 {/* Next episode floating action prompt near end of episode */}
                 {showNextPrompt && neighbors.next && (
@@ -1033,6 +1074,13 @@ export function VideoPreviewModal({
                     </div>
                     <button
                       type="button"
+                      onPointerEnter={() =>
+                        neighbors.next &&
+                        apiPrefetchPreview(neighbors.next.downloadUrl, quality, {
+                          title: neighbors.next.title,
+                          durationSeconds: neighbors.next.durationSeconds,
+                        })
+                      }
                       onClick={() => switchToEpisode(neighbors.next!)}
                       className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
                     >

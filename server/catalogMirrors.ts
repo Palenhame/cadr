@@ -682,19 +682,28 @@ export async function extractDatavexStreamByUrl(
   const resolvedHls = await resolveHlsVariants(parsed.hlsUrl, quality, signal, embedOrigin);
   await assertSafeExternalUrl(resolvedHls.streamUrl);
 
-  // Verify the HLS playlist is genuinely reachable and valid #EXTM3U
-  const check = await safeFetch(resolvedHls.streamUrl, {
-    signal,
-    timeoutMs: 7000,
-    headers: { Referer: embedOrigin },
-  });
-  if (!check.response.ok) {
-    await check.response.body?.cancel().catch(() => {});
-    throw new Error(`HLS поток Datavex недоступен (${check.response.status})`);
-  }
-  const checkText = await check.response.text();
-  if (!checkText.includes('#EXTM3U')) {
-    throw new Error('Поток Datavex вернул некорректный HLS-манифест');
+  let prefetchedManifestText =
+    resolvedHls.manifestUrl === resolvedHls.streamUrl ? resolvedHls.manifestText : undefined;
+  let prefetchedManifestUrl =
+    resolvedHls.manifestUrl === resolvedHls.streamUrl ? resolvedHls.manifestUrl : undefined;
+
+  // Only perform a verification fetch if resolveHlsVariants did not already read the target #EXTM3U
+  if (!prefetchedManifestText || !prefetchedManifestText.includes('#EXTM3U')) {
+    const check = await safeFetch(resolvedHls.streamUrl, {
+      signal,
+      timeoutMs: 7000,
+      headers: { Referer: embedOrigin },
+    });
+    if (!check.response.ok) {
+      await check.response.body?.cancel().catch(() => {});
+      throw new Error(`HLS поток Datavex недоступен (${check.response.status})`);
+    }
+    const checkText = await check.response.text();
+    if (!checkText.includes('#EXTM3U')) {
+      throw new Error('Поток Datavex вернул некорректный HLS-манифест');
+    }
+    prefetchedManifestText = checkText;
+    prefetchedManifestUrl = check.finalUrl || resolvedHls.streamUrl;
   }
 
   return {
@@ -707,6 +716,8 @@ export async function extractDatavexStreamByUrl(
     referer: embedOrigin,
     selectedHeight: resolvedHls.selectedHeight,
     variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
+    prefetchedManifestText,
+    prefetchedManifestUrl,
   };
 }
 

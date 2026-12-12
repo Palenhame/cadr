@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { computeAdaptiveRangeWindow } from './streamFastStart.ts';
 import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { Readable } from 'node:stream';
@@ -487,21 +488,12 @@ export async function fetchDriveMediaRange(params: {
   signal: AbortSignal;
 }): Promise<Response> {
   const { session, rangeHeader, signal } = params;
-  const MAX_CHUNK = 2 * 1024 * 1024;
-  let start = 0;
-  let end = MAX_CHUNK - 1;
-  if (rangeHeader) {
-    const match = rangeHeader.match(/bytes=(\d*)-(\d*)/);
-    if (match) {
-      start = match[1] ? Number(match[1]) : 0;
-      const requestedEnd = match[2] ? Number(match[2]) : start + MAX_CHUNK - 1;
-      if (!Number.isFinite(start) || start < 0) start = 0;
-      end = Number.isFinite(requestedEnd)
-        ? Math.min(requestedEnd, start + MAX_CHUNK - 1)
-        : start + MAX_CHUNK - 1;
-      if (end < start) end = start + MAX_CHUNK - 1;
-    }
-  }
+  const window = computeAdaptiveRangeWindow({
+    rangeHeader,
+    mode: 'remote',
+  });
+  const start = window.invalid ? 0 : window.start;
+  const end = window.invalid ? 262143 : window.end;
 
   return fetch(
     `${DRIVE_API_BASE}/files/${encodeURIComponent(session.driveFileId)}?alt=media`,

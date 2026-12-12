@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Download,
+  Loader2,
   Maximize,
   Minimize,
   Pause,
@@ -42,6 +43,7 @@ export function VideoPlayerModal({
   const [isMuted, setIsMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [mediaError, setMediaError] = useState<string | null>(null);
+  const [isBuffering, setIsBuffering] = useState(true);
 
   useEffect(() => {
     const syncFullscreen = () => {
@@ -64,6 +66,7 @@ export function VideoPlayerModal({
   useEffect(() => {
     if (!video) return;
     setMediaError(null);
+    setIsBuffering(true);
     setPlaybackRate(1);
     setCurrentTime(video.watchedSeconds || 0);
     setDuration(video.durationSeconds || 0);
@@ -286,38 +289,61 @@ export function VideoPlayerModal({
               </div>
             </div>
           ) : (
-            <video
-              ref={videoRef}
-              src={streamUrl}
-              preload="metadata"
-              playsInline
-              onClick={togglePlay}
-              onDoubleClick={() => void toggleFullscreen()}
-              onLoadedMetadata={(e) => {
-                const el = e.currentTarget;
-                setDuration(el.duration || video.durationSeconds || 0);
-                if (
-                  video.watchedSeconds > 5 &&
-                  video.watchedSeconds < (el.duration || 0) - 5
-                ) {
-                  el.currentTime = video.watchedSeconds;
-                }
-              }}
-              onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-              onPlay={() => setIsPlaying(true)}
-              onPause={(e) => {
-                setIsPlaying(false);
-                if (e.currentTarget.currentTime > 1) {
-                  onSaveProgress(video.id, e.currentTarget.currentTime);
-                }
-              }}
-              onError={() =>
-                setMediaError(
-                  'Не удалось загрузить видеопоток в плеере. Попробуйте обновить или скачать файл MP4.',
-                )
-              }
-              className="h-full max-h-full w-full max-w-full cursor-pointer object-contain"
-            />
+            <>
+              <video
+                ref={videoRef}
+                src={streamUrl}
+                preload="auto"
+                autoPlay
+                playsInline
+                poster={video.thumbnail || undefined}
+                onClick={togglePlay}
+                onDoubleClick={() => void toggleFullscreen()}
+                onLoadedData={() => setIsBuffering(false)}
+                onCanPlay={() => setIsBuffering(false)}
+                onWaiting={() => setIsBuffering(true)}
+                onLoadedMetadata={(e) => {
+                  const el = e.currentTarget;
+                  setDuration(el.duration || video.durationSeconds || 0);
+                  if (
+                    video.watchedSeconds > 5 &&
+                    video.watchedSeconds < (el.duration || 0) - 5
+                  ) {
+                    el.currentTime = video.watchedSeconds;
+                  }
+                  void el.play().catch(() => {});
+                }}
+                onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                onPlay={() => {
+                  setIsPlaying(true);
+                  setIsBuffering(false);
+                }}
+                onPause={(e) => {
+                  setIsPlaying(false);
+                  if (e.currentTarget.currentTime > 1) {
+                    onSaveProgress(video.id, e.currentTarget.currentTime);
+                  }
+                }}
+                onError={() => {
+                  setIsBuffering(false);
+                  setMediaError(
+                    'Не удалось загрузить видеопоток в плеере. Попробуйте обновить или скачать файл MP4.',
+                  );
+                }}
+                className="h-full max-h-full w-full max-w-full cursor-pointer object-contain"
+              />
+              {isBuffering && (
+                <div
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35"
+                >
+                  <div className="flex items-center gap-2 rounded-full bg-zinc-950/85 px-3.5 py-2 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-xs">
+                    <Loader2 className="h-4 w-4 animate-spin text-[#2563EB]" />
+                    <span>Подготавливаем воспроизведение…</span>
+                  </div>
+                </div>
+              )}
+            </>
           )}
         </div>
 

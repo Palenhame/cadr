@@ -134,11 +134,45 @@ export async function apiFetchEpisodes(url: string): Promise<EpisodesResponse> {
   return handleJson<EpisodesResponse>(res);
 }
 
+const recentPrefetches = new Map<string, number>();
+
+export function apiPrefetchPreview(
+  url: string,
+  quality: VideoQuality = 'best',
+  hints?: { title?: string; durationSeconds?: number; startSeconds?: number },
+): void {
+  const trimmed = url.trim();
+  if (!trimmed || !/^https?:\/\//i.test(trimmed)) return;
+  const key = `${trimmed.toLowerCase()}|${quality}|${Math.floor((hints?.startSeconds ?? 0) / 30)}`;
+  const now = Date.now();
+  const prev = recentPrefetches.get(key);
+  if (prev && now - prev < 60_000) return;
+  recentPrefetches.set(key, now);
+  if (recentPrefetches.size > 60) {
+    const oldest = recentPrefetches.keys().next().value;
+    if (oldest) recentPrefetches.delete(oldest);
+  }
+
+  const qs = new URLSearchParams({ url: trimmed, quality });
+  if (hints?.title && hints.title.trim()) {
+    qs.set('title', hints.title.trim().slice(0, 160));
+  }
+  if (typeof hints?.durationSeconds === 'number' && hints.durationSeconds > 0) {
+    qs.set('duration', String(Math.round(hints.durationSeconds)));
+  }
+  if (typeof hints?.startSeconds === 'number' && hints.startSeconds >= 5) {
+    qs.set('start', String(Math.floor(hints.startSeconds)));
+  }
+  void fetch(`/api/preview/prefetch?${qs.toString()}`, { priority: 'low' } as RequestInit).catch(
+    () => {},
+  );
+}
+
 export async function apiResolvePreview(
   url: string,
   signal?: AbortSignal,
   quality: VideoQuality = 'best',
-  hints?: { title?: string; durationSeconds?: number },
+  hints?: { title?: string; durationSeconds?: number; startSeconds?: number },
 ): Promise<PreviewInfo> {
   const qs = new URLSearchParams({ url, quality });
   if (hints?.title && hints.title.trim()) {
@@ -146,6 +180,9 @@ export async function apiResolvePreview(
   }
   if (typeof hints?.durationSeconds === 'number' && hints.durationSeconds > 0) {
     qs.set('duration', String(Math.round(hints.durationSeconds)));
+  }
+  if (typeof hints?.startSeconds === 'number' && hints.startSeconds >= 5) {
+    qs.set('start', String(Math.floor(hints.startSeconds)));
   }
   const res = await fetch(`/api/preview/resolve?${qs.toString()}`, {
     signal,

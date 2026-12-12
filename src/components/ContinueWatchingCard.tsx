@@ -7,6 +7,7 @@ import {
   formatWatchPosition,
   isWatchCompleted,
 } from '../shared/watchHistory';
+import { apiPrefetchPreview } from '../lib/api';
 import { platformAccentClass } from '../lib/covers';
 import { VideoThumbnail } from './VideoThumbnail';
 
@@ -109,15 +110,25 @@ export function ContinueWatchingCard({
     onResume(item);
   };
 
+  const triggerPrefetch = () => {
+    apiPrefetchPreview(item.activeUrl, 'best', {
+      title: item.activeTitle || item.title,
+      durationSeconds: item.durationSeconds,
+      startSeconds: item.watchedSeconds > 5 && !completed ? item.watchedSeconds : undefined,
+    });
+  };
+
   return (
     <article
       data-testid={`continue-card-${item.id}`}
+      onPointerEnter={triggerPrefetch}
       className="group flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors hover:border-slate-300 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-slate-700"
     >
       <div className="relative">
         <button
           type="button"
           onClick={handlePrimaryClick}
+          onFocus={triggerPrefetch}
           aria-label={`${primaryCtaLabel} «${item.title}»`}
           className="relative block w-full text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB]"
         >

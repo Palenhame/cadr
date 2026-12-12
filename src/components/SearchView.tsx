@@ -42,6 +42,7 @@ import {
   isUrlFavorited,
 } from '../shared/favorites';
 import { normalizeWatchUrlKey } from '../shared/watchHistory';
+import { apiPrefetchPreview } from '../lib/api';
 import { HERO_CINEMA_IMAGE, platformAccentClass } from '../lib/covers';
 import { ContinueWatchingCard } from './ContinueWatchingCard';
 import { FavoriteCard } from './FavoriteCard';
@@ -1320,6 +1321,18 @@ export function SearchView({
                           ) : (
                             <button
                               type="button"
+                              onPointerEnter={() =>
+                                apiPrefetchPreview(video.url, quality, {
+                                  title: video.title,
+                                  durationSeconds: video.durationSeconds,
+                                })
+                              }
+                              onFocus={() =>
+                                apiPrefetchPreview(video.url, quality, {
+                                  title: video.title,
+                                  durationSeconds: video.durationSeconds,
+                                })
+                              }
                               onClick={() => onPreviewVideo(video)}
                               aria-label={`Смотреть «${video.title}»`}
                               data-testid="card-watch-btn"

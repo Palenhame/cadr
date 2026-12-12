@@ -104,6 +104,8 @@ export interface ExtractedStream {
   progressStart?: number;
   selectedHeight?: number;
   variants?: ParsedStreamVariant[];
+  prefetchedManifestText?: string;
+  prefetchedManifestUrl?: string;
 }
 
 interface ActiveJobHandle {
@@ -187,6 +189,8 @@ export async function resolveHlsVariants(
   streamUrl: string;
   selectedHeight?: number;
   variants: ParsedStreamVariant[];
+  manifestText?: string;
+  manifestUrl?: string;
 }> {
   try {
     const { response, finalUrl } = await safeFetch(masterUrl, {
@@ -197,9 +201,15 @@ export async function resolveHlsVariants(
     if (!response.ok) return { streamUrl: masterUrl, variants: [] };
     const text = await response.text();
     const resolvedMasterUrl = finalUrl || masterUrl;
+    const isM3u8 = text.includes('#EXTM3U');
     const variants = parseHlsMasterVariants(text, resolvedMasterUrl);
     if (variants.length === 0) {
-      return { streamUrl: resolvedMasterUrl, variants: [] };
+      return {
+        streamUrl: resolvedMasterUrl,
+        variants: [],
+        manifestText: isM3u8 ? text : undefined,
+        manifestUrl: isM3u8 ? resolvedMasterUrl : undefined,
+      };
     }
     const chosen = selectStreamVariantForQuality(variants, quality) ?? variants[0];
 
@@ -211,6 +221,8 @@ export async function resolveHlsVariants(
       return {
         streamUrl: resolvedMasterUrl,
         selectedHeight: chosen.height,
+        manifestText: isM3u8 ? text : undefined,
+        manifestUrl: isM3u8 ? resolvedMasterUrl : undefined,
         variants: [
           {
             id: `${chosen.height}p`,
@@ -345,6 +357,10 @@ async function extractRutubeStream(
     referer: 'https://rutube.ru/',
     selectedHeight: resolvedHls.selectedHeight,
     variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
+    prefetchedManifestText:
+      resolvedHls.manifestUrl === resolvedHls.streamUrl ? resolvedHls.manifestText : undefined,
+    prefetchedManifestUrl:
+      resolvedHls.manifestUrl === resolvedHls.streamUrl ? resolvedHls.manifestUrl : undefined,
   };
 }
 

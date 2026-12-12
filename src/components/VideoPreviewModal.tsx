@@ -12,10 +12,10 @@ import {
   Heart,
   ListVideo,
   Loader2,
+  MonitorPlay,
   Play,
   RotateCcw,
   Search,
-  SkipForward,
   X,
 } from 'lucide-react';
 import type {
@@ -50,7 +50,13 @@ import {
   heightToVideoQualityPreset,
 } from '../shared/streamQuality';
 import { buildFastStartHlsConfig, pickFastStartLevel } from '../shared/hlsFastStart';
-import { apiFetchEpisodes, apiPrefetchPreview, apiResolvePreview } from '../lib/api';
+import {
+  apiFetchEpisodes,
+  apiPrefetchPreview,
+  apiResolvePreview,
+  apiSendWatchHistoryBeacon,
+} from '../lib/api';
+import { CinemaVideoPlayer, PlayerErrorBoundary } from './CinemaVideoPlayer';
 
 const PLAYBACK_SPEEDS = [0.75, 1, 1.25, 1.5, 2] as const;
 
@@ -94,12 +100,14 @@ export function VideoPreviewModal({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const hasAppliedResumeRef = useRef<boolean>(false);
+  const initialResumeTargetRef = useRef<number>(0);
   const pendingQualitySwitchRef = useRef<{ time: number; wasPlaying: boolean } | null>(null);
   const lastSavedAtRef = useRef<number>(0);
   const latestProgressRef = useRef<{ watchedSeconds: number; durationSeconds: number }>({
     watchedSeconds: 0,
     durationSeconds: 0,
   });
+  const persistLatestRef = useRef<(opts?: { beacon?: boolean; force?: boolean }) => void>(() => {});
 
   const [preview, setPreview] = useState<PreviewInfo | null>(null);
   const [selectedQualityId, setSelectedQualityId] = useState<string | undefined>(undefined);
@@ -208,7 +216,11 @@ export function VideoPreviewModal({
   }, [seriesUrl]);
 
   const buildHistoryPayload = useCallback(
-    (watchedSeconds: number, knownDuration?: number): WatchHistoryUpsertPayload | null => {
+    (
+      watchedSeconds: number,
+      knownDuration?: number,
+      allowReset = false,
+    ): WatchHistoryUpsertPayload | null => {
       if (!video) return null;
       const effectiveDuration =
         knownDuration && knownDuration > 0
@@ -230,15 +242,15 @@ export function VideoPreviewModal({
           ? 1
           : undefined);
 
-      const existingReplacedId = preview?.replacedFromUrl
-        ? buildWatchHistoryId({
-            seriesUrl,
-            activeUrl: preview.replacedFromUrl,
-          })
-        : undefined;
+      // Always keep a single stable ID anchored to the originally opened video/series URL
+      // so post-resolve redirects or mirrors never split watch progress into a second orphan record.
+      const canonicalId = buildWatchHistoryId({
+        seriesUrl,
+        activeUrl: preview?.replacedFromUrl || video.url,
+      });
 
       return {
-        ...(existingReplacedId ? { id: existingReplacedId } : {}),
+        id: canonicalId,
         title: showTitle,
         platform: preview?.platform ?? video.platform,
         channel: preview?.channel || video.channel,
@@ -251,6 +263,7 @@ export function VideoPreviewModal({
         activeEpisodeTitle: context?.episodeTitle || neighbors.current?.title || video.title,
         watchedSeconds: Math.max(0, Math.floor(watchedSeconds)),
         durationSeconds: effectiveDuration > 0 ? Math.floor(effectiveDuration) : undefined,
+        ...(allowReset ? { allowReset: true } : {}),
       };
     },
     [
@@ -279,51 +292,121 @@ export function VideoPreviewModal({
     (
       watchedSeconds: number,
       knownDuration?: number,
-      options?: { force?: boolean; keepalive?: boolean },
+      options?: { force?: boolean; keepalive?: boolean; beacon?: boolean; allowReset?: boolean },
     ) => {
-      const payload = buildHistoryPayload(watchedSeconds, knownDuration);
+      if (!Number.isFinite(watchedSeconds)) return;
+      // Never overwrite a valid saved resume position with 0..4s while the stream is still initializing
+      if (
+        !options?.allowReset &&
+        !hasAppliedResumeRef.current &&
+        initialResumeTargetRef.current >= 5 &&
+        watchedSeconds < 5
+      ) {
+        watchedSeconds = initialResumeTargetRef.current;
+      }
+
+      const payload = buildHistoryPayload(
+        watchedSeconds,
+        knownDuration,
+        Boolean(options?.allowReset),
+      );
       if (!payload) return;
+
       const now = Date.now();
-      if (!options?.force && now - lastSavedAtRef.current < 3800) {
+      if (!options?.force && now - lastSavedAtRef.current < 2400) {
+        latestProgressRef.current = {
+          watchedSeconds: payload.watchedSeconds,
+          durationSeconds: payload.durationSeconds ?? latestProgressRef.current.durationSeconds,
+        };
         return;
       }
       lastSavedAtRef.current = now;
       latestProgressRef.current = {
         watchedSeconds: payload.watchedSeconds,
-        durationSeconds: payload.durationSeconds ?? 0,
+        durationSeconds: payload.durationSeconds ?? latestProgressRef.current.durationSeconds,
       };
-      onSaveWatchHistory(payload, { keepalive: options?.keepalive });
+      if (options?.beacon) {
+        apiSendWatchHistoryBeacon(payload);
+      }
+      onSaveWatchHistory(payload, { keepalive: options?.keepalive || options?.beacon });
     },
     [buildHistoryPayload, onSaveWatchHistory],
   );
+
+  // Keep a ref-backed flush helper so close / unmount / visibilitychange / pagehide
+  // ALWAYS capture the latest real playback timestamp (never stale closures).
+  persistLatestRef.current = (opts?: { beacon?: boolean; force?: boolean }) => {
+    const el = videoRef.current;
+    const rawElTime = el && Number.isFinite(el.currentTime) ? el.currentTime : 0;
+    const hasElRealTime =
+      el != null &&
+      el.readyState >= 1 &&
+      Number.isFinite(el.currentTime) &&
+      (el.currentTime >= 1 || hasAppliedResumeRef.current);
+
+    let sec = hasElRealTime ? rawElTime : latestProgressRef.current.watchedSeconds;
+    if (
+      !hasAppliedResumeRef.current &&
+      initialResumeTargetRef.current >= 5 &&
+      sec < 5
+    ) {
+      sec = initialResumeTargetRef.current;
+    } else if (sec < 1 && latestProgressRef.current.watchedSeconds >= 5) {
+      sec = latestProgressRef.current.watchedSeconds;
+    }
+
+    const dur =
+      el && Number.isFinite(el.duration) && el.duration > 0
+        ? el.duration
+        : latestProgressRef.current.durationSeconds || durationSec;
+    persistProgress(sec, dur, {
+      force: opts?.force ?? true,
+      keepalive: true,
+      beacon: opts?.beacon,
+    });
+  };
 
   // Immediately pin to Media Library ("Продолжить просмотр") when opening any video or episode
   useEffect(() => {
     if (!video) return;
     hasAppliedResumeRef.current = false;
+    initialResumeTargetRef.current = resumeTargetSeconds;
     setShowNextPrompt(false);
-    setResumedFromSec(0);
+    setResumedFromSec(resumeTargetSeconds >= 5 ? resumeTargetSeconds : 0);
     setCurrentTimeSec(resumeTargetSeconds);
     latestProgressRef.current = {
       watchedSeconds: resumeTargetSeconds,
       durationSeconds: video.durationSeconds || 0,
     };
     persistProgress(resumeTargetSeconds, video.durationSeconds, { force: true });
+
+    return () => {
+      // Flush latest progress whenever video changes or modal unmounts
+      persistLatestRef.current({ force: true, beacon: false });
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [video?.url, seriesUrl]);
 
-  // Save progress reliably on page hide / tab close
+  // Save progress reliably on page hide, tab close, or mobile app switch (visibilitychange)
   useEffect(() => {
     if (!video) return;
-    const handlePageHide = () => {
-      const el = videoRef.current;
-      const sec = el && Number.isFinite(el.currentTime) ? el.currentTime : latestProgressRef.current.watchedSeconds;
-      const dur = el && Number.isFinite(el.duration) && el.duration > 0 ? el.duration : latestProgressRef.current.durationSeconds;
-      persistProgress(sec, dur, { force: true, keepalive: true });
+    const flushOnExit = () => {
+      persistLatestRef.current({ force: true, beacon: true });
     };
-    window.addEventListener('pagehide', handlePageHide);
-    return () => window.removeEventListener('pagehide', handlePageHide);
-  }, [video, persistProgress]);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        flushOnExit();
+      }
+    };
+    window.addEventListener('pagehide', flushOnExit);
+    window.addEventListener('beforeunload', flushOnExit);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flushOnExit);
+      window.removeEventListener('beforeunload', flushOnExit);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    };
+  }, [video]);
 
   const formatUiError = (err: unknown): string => {
     if (err instanceof Error) {
@@ -420,15 +503,26 @@ export function VideoPreviewModal({
     const el = videoRef.current;
     if (!el || !preview || !activeMediaUrl || preview.kind === 'embed' || useEmbedFallback) return;
 
-    if (hlsRef.current) {
-      hlsRef.current.destroy();
-      hlsRef.current = null;
-    }
+    let isCancelled = false;
 
+    const destroyHlsSafely = () => {
+      const existing = hlsRef.current;
+      hlsRef.current = null;
+      if (existing) {
+        try {
+          existing.destroy();
+        } catch {
+          // Ignore teardown race errors in HLS.js
+        }
+      }
+    };
+
+    destroyHlsSafely();
     setActualResolution(null);
     setIsVideoBuffering(true);
 
     const triggerFallbackOrError = (message: string) => {
+      if (isCancelled) return;
       setIsVideoBuffering(false);
       if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
         setUseEmbedFallback(true);
@@ -440,17 +534,23 @@ export function VideoPreviewModal({
 
     const pendingSwitch = pendingQualitySwitchRef.current;
     const knownDur = preview.durationSeconds || durationSec || video?.durationSeconds || 0;
+    const targetResume = initialResumeTargetRef.current;
     const initialResumeStart =
       pendingSwitch && pendingSwitch.time > 0.5
         ? pendingSwitch.time
         : !hasAppliedResumeRef.current &&
-            resumeTargetSeconds >= 5 &&
-            (!knownDur || resumeTargetSeconds < knownDur - 12)
-          ? resumeTargetSeconds
+            targetResume >= 5 &&
+            (!knownDur || targetResume < knownDur - 12)
+          ? targetResume
           : 0;
 
     const seekAndPlay = (hlsHandledStart = false) => {
-      el.playbackRate = playbackSpeed;
+      if (isCancelled) return;
+      try {
+        el.playbackRate = playbackSpeed;
+      } catch {
+        // Ignore unsupported playbackRate
+      }
       const activePendingSwitch = pendingQualitySwitchRef.current;
       if (activePendingSwitch) {
         if (!hlsHandledStart && activePendingSwitch.time > 0.5) {
@@ -466,57 +566,79 @@ export function VideoPreviewModal({
         return;
       }
 
-      if (!hasAppliedResumeRef.current && resumeTargetSeconds >= 5) {
+      if (!hasAppliedResumeRef.current && targetResume >= 5) {
         const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
-        if (!dur || resumeTargetSeconds < dur - 12) {
-          if (!hlsHandledStart) {
+        if (!dur || targetResume < dur - 12) {
+          if (hlsHandledStart) {
+            setResumedFromSec(targetResume);
+            hasAppliedResumeRef.current = true;
+          } else if (el.readyState >= 1) {
             try {
-              el.currentTime = resumeTargetSeconds;
+              el.currentTime = targetResume;
+              setResumedFromSec(targetResume);
+              hasAppliedResumeRef.current = true;
             } catch {
               // Seek will retry on loadedmetadata
             }
           }
-          setResumedFromSec(resumeTargetSeconds);
         }
-        hasAppliedResumeRef.current = true;
       }
       void el.play().catch(() => {});
     };
 
     if (activeMediaKind === 'hls') {
       if (Hls.isSupported()) {
-        const hlsConfig = buildFastStartHlsConfig(initialResumeStart);
-        const hls = new Hls(hlsConfig);
-        hlsRef.current = hls;
-        hls.loadSource(activeMediaUrl);
-        hls.attachMedia(el);
-        hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
-          // Fast-start on multi-bitrate master playlists: fetch tiny initial segment first,
-          // then immediately ramp to maximum HD quality on segment #2+ for minimal TTFF.
-          if (data.levels && data.levels.length > 1) {
-            const plan = pickFastStartLevel(data.levels);
-            hls.startLevel = plan.initialLevel;
-            hls.nextLevel = plan.targetMaxLevel;
-          }
-          seekAndPlay(hlsConfig.startPosition > 0);
-        });
-        let networkRecoveryAttempts = 0;
-        let mediaRecoveryAttempts = 0;
-        hls.on(Hls.Events.ERROR, (_event, data) => {
-          if (!data.fatal) return;
-          if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 2) {
-            networkRecoveryAttempts += 1;
-            hls.startLoad();
-            return;
-          }
-          if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 2) {
-            mediaRecoveryAttempts += 1;
-            hls.recoverMediaError();
-            return;
-          }
-          hls.destroy();
-          triggerFallbackOrError('Не удалось воспроизвести HLS-поток');
-        });
+        try {
+          const hlsConfig = buildFastStartHlsConfig(initialResumeStart);
+          const hls = new Hls(hlsConfig);
+          hlsRef.current = hls;
+          hls.loadSource(activeMediaUrl);
+          hls.attachMedia(el);
+          hls.on(Hls.Events.MANIFEST_PARSED, (_event, data) => {
+            if (isCancelled || hlsRef.current !== hls) return;
+            try {
+              if (data.levels && data.levels.length > 1) {
+                const plan = pickFastStartLevel(data.levels);
+                hls.startLevel = plan.initialLevel;
+                hls.nextLevel = plan.targetMaxLevel;
+              }
+            } catch {
+              // Non-fatal level selection fallback
+            }
+            seekAndPlay(hlsConfig.startPosition > 0);
+          });
+          let networkRecoveryAttempts = 0;
+          let mediaRecoveryAttempts = 0;
+          hls.on(Hls.Events.ERROR, (_event, data) => {
+            if (isCancelled || hlsRef.current !== hls || !data.fatal) return;
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 2) {
+              networkRecoveryAttempts += 1;
+              try {
+                hls.startLoad();
+                return;
+              } catch {
+                // Fall through to destroy
+              }
+            }
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 2) {
+              mediaRecoveryAttempts += 1;
+              try {
+                if (mediaRecoveryAttempts === 2) {
+                  hls.swapAudioCodec();
+                }
+                hls.recoverMediaError();
+                return;
+              } catch {
+                // Fall through to destroy
+              }
+            }
+            destroyHlsSafely();
+            triggerFallbackOrError('Не удалось воспроизвести HLS-поток');
+          });
+        } catch {
+          destroyHlsSafely();
+          triggerFallbackOrError('Не удалось инициализировать HLS-плеер');
+        }
       } else if (el.canPlayType('application/vnd.apple.mpegurl')) {
         el.src = activeMediaUrl;
         seekAndPlay(false);
@@ -529,26 +651,25 @@ export function VideoPreviewModal({
     }
 
     return () => {
-      if (hlsRef.current) {
-        hlsRef.current.destroy();
-        hlsRef.current = null;
-      }
+      isCancelled = true;
+      destroyHlsSafely();
       setIsVideoBuffering(false);
-      el.pause();
-      el.removeAttribute('src');
-      el.load();
+      try {
+        el.pause();
+        if (activeMediaKind !== 'hls') {
+          el.removeAttribute('src');
+        }
+      } catch {
+        // Ignore media teardown errors
+      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [preview, activeMediaUrl, activeMediaKind, useEmbedFallback]);
 
   const handleCloseWithSave = useCallback(() => {
-    const el = videoRef.current;
-    if (el && Number.isFinite(el.currentTime)) {
-      const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
-      persistProgress(el.currentTime, dur, { force: true, keepalive: true });
-    }
+    persistLatestRef.current({ force: true, beacon: false });
     onClose();
-  }, [durationSec, persistProgress, onClose]);
+  }, [onClose]);
 
   // Close on Escape
   useEffect(() => {
@@ -701,10 +822,16 @@ export function VideoPreviewModal({
   const restartFromBeginning = () => {
     const el = videoRef.current;
     if (!el) return;
-    el.currentTime = 0;
+    try {
+      el.currentTime = 0;
+    } catch {
+      // Ignore before metadata
+    }
+    hasAppliedResumeRef.current = true;
+    initialResumeTargetRef.current = 0;
     setCurrentTimeSec(0);
     setResumedFromSec(0);
-    persistProgress(0, durationSec, { force: true });
+    persistProgress(0, durationSec, { force: true, allowReset: true });
     void el.play().catch(() => {});
   };
 
@@ -939,24 +1066,85 @@ export function VideoPreviewModal({
                 </div>
               </div>
             ) : (
-              <>
-                <video
-                  ref={videoRef}
-                  controls
-                  playsInline
-                  preload="auto"
+              <PlayerErrorBoundary
+                resetKey={`${video.url}|${activeMediaUrl || ''}|${retryNonce}`}
+                fallbackEmbedLabel={
+                  effectivePlatform === 'vk'
+                    ? 'Плеер VK Видео'
+                    : effectivePlatform === 'rutube'
+                      ? 'Плеер Rutube'
+                      : 'Плеер площадки'
+                }
+                onSwitchToEmbed={
+                  preview?.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)
+                    ? () => setUseEmbedFallback(true)
+                    : undefined
+                }
+                onRetry={() => setRetryNonce((n) => n + 1)}
+              >
+                <CinemaVideoPlayer
+                  videoRef={videoRef}
                   poster={preview?.thumbnail || video.thumbnail || undefined}
-                  onLoadedData={() => setIsVideoBuffering(false)}
-                  onCanPlay={() => setIsVideoBuffering(false)}
-                  onPlaying={() => setIsVideoBuffering(false)}
-                  onWaiting={() => setIsVideoBuffering(true)}
-                  onLoadedMetadata={(e) => {
-                    const el = e.currentTarget;
+                  title={video.title}
+                  subtitle={`${platformLabel(effectivePlatform)}${realQualityLabel ? ` · ${realQualityLabel}` : ''}`}
+                  durationHint={durationSec || video.durationSeconds || 0}
+                  playbackSpeed={playbackSpeed}
+                  onPlaybackSpeedChange={setPlaybackSpeed}
+                  qualities={preview?.qualities}
+                  activeQualityId={activeQualityOption?.id}
+                  qualityLabel={realQualityLabel}
+                  onSelectQuality={handleSelectPlayerQuality}
+                  fallbackEmbedLabel={
+                    effectivePlatform === 'vk'
+                      ? 'Плеер VK Видео'
+                      : effectivePlatform === 'rutube'
+                        ? 'Плеер Rutube'
+                        : 'Плеер площадки'
+                  }
+                  onSwitchToEmbed={
+                    preview?.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)
+                      ? () => setUseEmbedFallback(true)
+                      : undefined
+                  }
+                  isBuffering={isVideoBuffering}
+                  resumedFromSec={resumedFromSec}
+                  onRestartFromBeginning={restartFromBeginning}
+                  hasPrevEpisode={Boolean(neighbors.prev)}
+                  hasNextEpisode={Boolean(neighbors.next)}
+                  prevEpisodeLabel={
+                    neighbors.prev ? `Предыдущая серия (${neighbors.prev.number})` : undefined
+                  }
+                  nextEpisodeLabel={
+                    neighbors.next ? `Следующая серия (${neighbors.next.number})` : undefined
+                  }
+                  onPrevEpisode={neighbors.prev ? () => switchToEpisode(neighbors.prev!) : undefined}
+                  onNextEpisode={neighbors.next ? () => switchToEpisode(neighbors.next!) : undefined}
+                  nextEpisodePrompt={
+                    showNextPrompt && neighbors.next
+                      ? {
+                          number: neighbors.next.number,
+                          title: neighbors.next.title,
+                          onPlay: () => switchToEpisode(neighbors.next!),
+                          onPrefetch: () =>
+                            neighbors.next &&
+                            apiPrefetchPreview(neighbors.next.downloadUrl, quality, {
+                              title: neighbors.next.title,
+                              durationSeconds: neighbors.next.durationSeconds,
+                            }),
+                        }
+                      : null
+                  }
+                  onVideoLoadedData={() => setIsVideoBuffering(false)}
+                  onVideoCanPlay={() => setIsVideoBuffering(false)}
+                  onVideoPlaying={() => setIsVideoBuffering(false)}
+                  onVideoWaiting={() => setIsVideoBuffering(true)}
+                  onVideoLoadedMetadata={(el) => {
                     if (el.videoWidth > 0 && el.videoHeight > 0) {
                       setActualResolution({ width: el.videoWidth, height: el.videoHeight });
                     }
                     const d = el.duration;
                     const pendingSwitch = pendingQualitySwitchRef.current;
+                    const targetResume = initialResumeTargetRef.current;
                     if (pendingSwitch) {
                       pendingQualitySwitchRef.current = null;
                       if (pendingSwitch.time > 0.5 && (!Number.isFinite(d) || pendingSwitch.time < d - 2)) {
@@ -974,28 +1162,37 @@ export function VideoPreviewModal({
                       setDurationSec(rounded);
                       if (
                         !hasAppliedResumeRef.current &&
-                        resumeTargetSeconds >= 5 &&
-                        resumeTargetSeconds < rounded - 12
+                        targetResume >= 5 &&
+                        targetResume < rounded - 12
                       ) {
-                        el.currentTime = resumeTargetSeconds;
-                        setResumedFromSec(resumeTargetSeconds);
+                        try {
+                          el.currentTime = targetResume;
+                        } catch {
+                          // Ignore seek failure
+                        }
+                        setResumedFromSec(targetResume);
                         hasAppliedResumeRef.current = true;
+                        persistProgress(targetResume, rounded, { force: true });
+                      } else {
+                        hasAppliedResumeRef.current = true;
+                        persistProgress(el.currentTime || targetResume, rounded, { force: true });
                       }
-                      persistProgress(el.currentTime || resumeTargetSeconds, rounded, { force: true });
                     }
                     if (Number.isFinite(d) && d > 0) {
                       setDurationSec(Math.round(d));
                     }
-                    el.playbackRate = playbackSpeed;
+                    try {
+                      el.playbackRate = playbackSpeed;
+                    } catch {
+                      // Ignore unsupported playbackRate
+                    }
                   }}
-                  onResize={(e) => {
-                    const el = e.currentTarget;
+                  onVideoResize={(el) => {
                     if (el.videoWidth > 0 && el.videoHeight > 0) {
                       setActualResolution({ width: el.videoWidth, height: el.videoHeight });
                     }
                   }}
-                  onTimeUpdate={(e) => {
-                    const el = e.currentTarget;
+                  onVideoTimeUpdate={(el) => {
                     const cur = el.currentTime;
                     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
                     if (!Number.isFinite(cur)) return;
@@ -1013,27 +1210,30 @@ export function VideoPreviewModal({
                       setShowNextPrompt(false);
                     }
                   }}
-                  onPause={(e) => {
-                    const el = e.currentTarget;
+                  onVideoPause={(el) => {
                     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
                     persistProgress(el.currentTime, dur, { force: true });
                   }}
-                  onSeeked={(e) => {
-                    const el = e.currentTarget;
+                  onVideoSeeked={(el) => {
                     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
+                    hasAppliedResumeRef.current = true;
                     setCurrentTimeSec(Math.floor(el.currentTime));
                     persistProgress(el.currentTime, dur, { force: true });
                   }}
-                  onEnded={(e) => {
-                    const el = e.currentTarget;
+                  onVideoEnded={(el) => {
                     const dur = Number.isFinite(el.duration) && el.duration > 0 ? el.duration : durationSec;
+                    hasAppliedResumeRef.current = true;
                     persistProgress(dur || el.currentTime, dur, { force: true });
                     if (neighbors.next) {
                       setShowNextPrompt(true);
                     }
                   }}
-                  onError={(e) => {
-                    const el = e.currentTarget;
+                  onSeekAction={(newSeconds, dur) => {
+                    hasAppliedResumeRef.current = true;
+                    setCurrentTimeSec(Math.floor(newSeconds));
+                    persistProgress(newSeconds, dur || durationSec, { force: true, allowReset: newSeconds < 5 });
+                  }}
+                  onVideoError={(el) => {
                     if (!el.getAttribute('src') && !hlsRef.current) return;
                     setIsVideoBuffering(false);
                     if (preview) {
@@ -1045,51 +1245,8 @@ export function VideoPreviewModal({
                       }
                     }
                   }}
-                  className="h-full w-full object-contain"
                 />
-
-                {isVideoBuffering && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/35"
-                  >
-                    <div className="flex items-center gap-2 rounded-full bg-zinc-950/85 px-3.5 py-2 text-xs font-medium text-zinc-200 shadow-lg backdrop-blur-xs">
-                      <Loader2 className="h-4 w-4 animate-spin text-[#2563EB]" />
-                      <span>Загружаем первые кадры…</span>
-                    </div>
-                  </div>
-                )}
-
-                {/* Next episode floating action prompt near end of episode */}
-                {showNextPrompt && neighbors.next && (
-                  <div className="absolute right-4 bottom-16 z-20 flex items-center gap-3 rounded-xl border border-zinc-700/90 bg-zinc-950/92 px-3.5 py-2.5 shadow-xl backdrop-blur-sm">
-                    <div className="min-w-0">
-                      <p className="text-[11px] font-medium text-zinc-400">Следующая серия</p>
-                      <p className="max-w-[200px] truncate text-xs font-semibold text-white">
-                        Серия {neighbors.next.number}
-                        {neighbors.next.title && !/серия/i.test(neighbors.next.title)
-                          ? ` · ${neighbors.next.title}`
-                          : ''}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onPointerEnter={() =>
-                        neighbors.next &&
-                        apiPrefetchPreview(neighbors.next.downloadUrl, quality, {
-                          title: neighbors.next.title,
-                          durationSeconds: neighbors.next.durationSeconds,
-                        })
-                      }
-                      onClick={() => switchToEpisode(neighbors.next!)}
-                      className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
-                    >
-                      <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Включить</span>
-                    </button>
-                  </div>
-                )}
-              </>
+              </PlayerErrorBoundary>
             )}
           </div>
 
@@ -1291,11 +1448,17 @@ export function VideoPreviewModal({
                 </span>
                 <button
                   type="button"
-                  onClick={() => setRetryNonce((n) => n + 1)}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1 text-[11px] font-medium text-zinc-300 transition-colors hover:bg-zinc-800 hover:text-white"
+                  onClick={() => {
+                    if (preview && preview.kind !== 'embed' && activeMediaUrl) {
+                      setUseEmbedFallback(false);
+                    } else {
+                      setRetryNonce((n) => n + 1);
+                    }
+                  }}
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:bg-zinc-800 hover:text-white"
                 >
                   <RotateCcw className="h-3 w-3" aria-hidden="true" />
-                  <span>Прямой поток</span>
+                  <span>Плеер Кадра</span>
                 </button>
               </div>
             ) : (
@@ -1385,6 +1548,25 @@ export function VideoPreviewModal({
                   >
                     <RotateCcw className="h-3 w-3" aria-hidden="true" />
                     <span>С начала</span>
+                  </button>
+                )}
+
+                {preview?.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl) && (
+                  <button
+                    type="button"
+                    onClick={() => setUseEmbedFallback(true)}
+                    data-testid="preview-switch-embed-btn"
+                    title="Переключиться на официальный встроенный плеер площадки"
+                    className="inline-flex items-center gap-1 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1.5 text-[11px] font-medium text-zinc-300 transition-colors hover:border-zinc-700 hover:bg-zinc-800 hover:text-white"
+                  >
+                    <MonitorPlay className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+                    <span>
+                      {effectivePlatform === 'vk'
+                        ? 'Плеер VK'
+                        : effectivePlatform === 'rutube'
+                          ? 'Плеер Rutube'
+                          : 'Плеер площадки'}
+                    </span>
                   </button>
                 )}
               </>

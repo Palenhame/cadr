@@ -1,4 +1,6 @@
 import type {
+  DiscoveryChatTurnRequest,
+  DiscoveryChatTurnResponse,
   DownloadJob,
   EconomyMode,
   EpisodesResponse,
@@ -23,6 +25,19 @@ async function handleJson<T>(res: Response): Promise<T> {
     throw new Error(data.error || `Ошибка сервера (${res.status})`);
   }
   return data;
+}
+
+export async function apiDiscoveryChatTurn(
+  payload: DiscoveryChatTurnRequest,
+  signal?: AbortSignal,
+): Promise<DiscoveryChatTurnResponse> {
+  const res = await fetch('/api/discovery/chat', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal,
+  });
+  return handleJson<DiscoveryChatTurnResponse>(res);
 }
 
 export async function apiSearchVideos(params: {
@@ -234,12 +249,34 @@ export async function apiFetchLibrary(): Promise<LibraryVideo[]> {
 export async function apiUpdateWatchProgress(
   videoId: string,
   watchedSeconds: number,
+  options?: { keepalive?: boolean },
 ): Promise<void> {
   await fetch(`/api/library/${encodeURIComponent(videoId)}`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ watchedSeconds }),
-  });
+    body: JSON.stringify({ watchedSeconds: Math.max(0, Math.floor(watchedSeconds)) }),
+    keepalive: options?.keepalive,
+  }).catch(() => {});
+}
+
+export function apiSendLibraryProgressBeacon(
+  videoId: string,
+  watchedSeconds: number,
+): void {
+  const url = `/api/library/${encodeURIComponent(videoId)}/progress`;
+  const body = JSON.stringify({ watchedSeconds: Math.max(0, Math.floor(watchedSeconds)) });
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const ok = navigator.sendBeacon(
+        url,
+        new Blob([body], { type: 'application/json' }),
+      );
+      if (ok) return;
+    }
+  } catch {
+    // Fall through to keepalive fetch
+  }
+  void apiUpdateWatchProgress(videoId, watchedSeconds, { keepalive: true });
 }
 
 export async function apiDeleteLibraryVideo(
@@ -275,6 +312,27 @@ export async function apiUpsertWatchHistory(
     keepalive: options?.keepalive,
   });
   return handleJson<{ item: WatchHistoryItem; items: WatchHistoryItem[] }>(res);
+}
+
+export function apiSendWatchHistoryBeacon(payload: WatchHistoryUpsertPayload): void {
+  const body = JSON.stringify(payload);
+  try {
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const ok = navigator.sendBeacon(
+        '/api/watch-history',
+        new Blob([body], { type: 'application/json' }),
+      );
+      if (ok) return;
+    }
+  } catch {
+    // Fall through to keepalive fetch
+  }
+  void fetch('/api/watch-history', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+    keepalive: true,
+  }).catch(() => {});
 }
 
 export async function apiDeleteWatchHistory(id: string): Promise<void> {

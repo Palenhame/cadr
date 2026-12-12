@@ -1645,11 +1645,13 @@ export function isCandidateSuitableForSuggestionFrame(
 export async function enrichTitleSuggestionsWithMedia(
   suggestions: TitleSuggestionCard[],
   videoCandidates: VideoSearchResult[] = [],
+  maxItems = 6,
 ): Promise<TitleSuggestionCard[]> {
   if (suggestions.length === 0) return [];
 
+  const limit = Math.max(1, Math.min(16, Math.floor(maxItems)));
   const enriched = await Promise.all(
-    suggestions.slice(0, 6).map(async (card) => {
+    suggestions.slice(0, limit).map(async (card) => {
       const candidateFrames: string[] = [];
       const seenFrameKeys = new Set<string>();
       const pushUnique = (target: string[], rawUrl?: string) => {

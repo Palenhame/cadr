@@ -103,6 +103,44 @@ export interface SelectedTitlePick {
   country?: string;
 }
 
+export interface DiscoveryTitleCard extends TitleSuggestionCard {
+  tier: 'top' | 'secondary';
+  caveat?: string;
+}
+
+export interface DiscoveryChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  topPicks?: DiscoveryTitleCard[];
+  question?: string;
+  options?: SearchClarificationOption[];
+  createdAt: string;
+}
+
+export interface DiscoveryChatHistoryTurn {
+  role: 'user' | 'assistant';
+  text: string;
+  topTitles?: string[];
+}
+
+export interface DiscoveryChatTurnRequest {
+  messages: DiscoveryChatHistoryTurn[];
+  scope: SearchScope;
+  shownTopTitles?: string[];
+  shownSecondaryTitles?: string[];
+}
+
+export interface DiscoveryChatTurnResponse {
+  assistantMessage: string;
+  question?: string;
+  options: SearchClarificationOption[];
+  topPicks: DiscoveryTitleCard[];
+  secondaryPicks: DiscoveryTitleCard[];
+  model: string;
+  totalTokens: number;
+}
+
 export interface DeepSearchAnalysis {
   contentType: MediaContentType;
   contentTypeLabel: string;
@@ -317,6 +355,7 @@ export interface WatchHistoryUpsertPayload {
   activeEpisodeTitle?: string;
   watchedSeconds: number;
   durationSeconds?: number;
+  allowReset?: boolean;
 }
 
 export interface WatchPlaybackContext {

@@ -11,6 +11,7 @@ import {
   getSavedEpisodeProgress,
   isWatchCompleted,
   normalizeWatchUrlKey,
+  reconcileWatchHistoryWithLocalBackup,
   removeWatchHistoryItem,
   upsertWatchHistoryItem,
 } from './watchHistory.ts';
@@ -236,4 +237,89 @@ test('progress formatting and episode title parsing handle edge cases cleanly', 
   assert.match(generatedId, /^wh_[a-f0-9]{12,32}$/i);
   const emptyList: WatchHistoryItem[] = [];
   assert.equal(removeWatchHistoryItem(emptyList, 'wh_missing').length, 0);
+});
+
+test('upsertWatchHistoryItem protects saved progress from pre-resume 1..4s overwrites unless allowReset is true', () => {
+  const activeUrl = 'https://vkvideo.ru/video-100_200';
+  const saved = upsertWatchHistoryItem(
+    [],
+    {
+      title: 'Интерстеллар (2014)',
+      platform: 'vk',
+      activeUrl,
+      watchedSeconds: 2535,
+      durationSeconds: 10140,
+    },
+    '2026-12-12T10:00:00.000Z',
+  );
+  assert.equal(saved.item.watchedSeconds, 2535);
+
+  // Accidental pre-resume event at 2s must NOT overwrite 2535s
+  const preResumeNoise = upsertWatchHistoryItem(
+    saved.items,
+    {
+      title: 'Интерстеллар (2014)',
+      platform: 'vk',
+      activeUrl,
+      watchedSeconds: 2,
+      durationSeconds: 10140,
+    },
+    '2026-12-12T10:01:00.000Z',
+  );
+  assert.equal(preResumeNoise.item.watchedSeconds, 2535);
+
+  // Explicit user "Restart from 0:00" with allowReset: true MUST reset to 0
+  const explicitReset = upsertWatchHistoryItem(
+    preResumeNoise.items,
+    {
+      title: 'Интерстеллар (2014)',
+      platform: 'vk',
+      activeUrl,
+      watchedSeconds: 0,
+      durationSeconds: 10140,
+      allowReset: true,
+    },
+    '2026-12-12T10:02:00.000Z',
+  );
+  assert.equal(explicitReset.item.watchedSeconds, 0);
+});
+
+test('reconcileWatchHistoryWithLocalBackup adopts newer local progress when server lags behind', () => {
+  const activeUrl = 'https://vkvideo.ru/video-999_888';
+  const initial = upsertWatchHistoryItem(
+    [],
+    {
+      title: 'Начало (2010)',
+      platform: 'vk',
+      activeUrl,
+      watchedSeconds: 420,
+      durationSeconds: 8880,
+    },
+    '2026-12-12T10:00:00.000Z',
+  );
+
+  const reconciled = reconcileWatchHistoryWithLocalBackup(initial.items, {
+    [initial.item.id]: {
+      id: initial.item.id,
+      activeUrl,
+      watchedSeconds: 1845,
+      durationSeconds: 8880,
+      updatedAt: '2026-12-12T10:05:00.000Z',
+    },
+  });
+
+  assert.equal(reconciled[0].watchedSeconds, 1845);
+  assert.equal(reconciled[0].updatedAt, '2026-12-12T10:05:00.000Z');
+
+  // Older local backup must NOT downgrade newer server progress
+  const staleBackup = reconcileWatchHistoryWithLocalBackup(reconciled, {
+    [initial.item.id]: {
+      id: initial.item.id,
+      activeUrl,
+      watchedSeconds: 600,
+      durationSeconds: 8880,
+      updatedAt: '2026-12-12T10:01:00.000Z',
+    },
+  });
+  assert.equal(staleBackup[0].watchedSeconds, 1845);
 });

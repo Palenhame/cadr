@@ -6,6 +6,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import type {
+  DiscoveryChatHistoryTurn,
   EconomyMode,
   SearchClarificationTurn,
   SearchScope,
@@ -15,6 +16,7 @@ import type {
   WatchItemKind,
 } from './src/shared/types.ts';
 import { detectPlatform, isSafeHttpUrl } from './src/shared/videoUtils.ts';
+import { runDiscoveryChatTurn } from './server/discoveryChat.ts';
 import { fetchReleaseEpisodes } from './server/episodes.ts';
 import { searchVideosWithAI } from './server/geminiSearch.ts';
 import { getGigaChatConfig } from './server/gigachatSearch.ts';
@@ -226,6 +228,80 @@ async function startServer() {
     } catch (err) {
       const message =
         err instanceof Error ? err.message : 'Ошибка поиска видео через нейросеть';
+      const status =
+        message.includes('API-ключ') || message.includes('API_KEY')
+          ? 503
+          : message.includes('429') || message.includes('RESOURCE_EXHAUSTED')
+            ? 429
+            : 500;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // --- Dedicated "What to Watch" Discovery Chat Mode ---
+  app.post('/api/discovery/chat', async (req, res) => {
+    try {
+      const body = req.body as Record<string, unknown>;
+      const rawScope = body.scope;
+      const scope: SearchScope =
+        rawScope === 'vk' ||
+        rawScope === 'rutube' ||
+        rawScope === 'movies' ||
+        rawScope === 'anime' ||
+        rawScope === 'all'
+          ? rawScope
+          : 'priority';
+
+      const messages: DiscoveryChatHistoryTurn[] = [];
+      if (Array.isArray(body.messages)) {
+        for (const item of body.messages) {
+          if (!item || typeof item !== 'object') continue;
+          const rec = item as Record<string, unknown>;
+          const role = rec.role === 'assistant' ? 'assistant' : rec.role === 'user' ? 'user' : null;
+          const text = typeof rec.text === 'string' ? rec.text.trim().slice(0, 500) : '';
+          if (!role || !text) continue;
+          const topTitles = Array.isArray(rec.topTitles)
+            ? rec.topTitles
+                .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+                .map((t) => t.trim().slice(0, 110))
+                .slice(0, 6)
+            : undefined;
+          messages.push({
+            role,
+            text,
+            ...(topTitles && topTitles.length > 0 ? { topTitles } : {}),
+          });
+          if (messages.length >= 16) break;
+        }
+      }
+
+      if (messages.length === 0) {
+        res.status(400).json({ error: 'Напишите, что вы хотели бы посмотреть' });
+        return;
+      }
+
+      const sanitizeTitleArray = (raw: unknown, max: number): string[] =>
+        Array.isArray(raw)
+          ? raw
+              .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+              .map((t) => t.trim().slice(0, 110))
+              .slice(0, max)
+          : [];
+
+      const shownTopTitles = sanitizeTitleArray(body.shownTopTitles, 30);
+      const shownSecondaryTitles = sanitizeTitleArray(body.shownSecondaryTitles, 40);
+
+      const result = await runDiscoveryChatTurn({
+        messages,
+        scope,
+        shownTopTitles,
+        shownSecondaryTitles,
+      });
+
+      res.json(result);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Не удалось подобрать тайтлы в чате';
       const status =
         message.includes('API-ключ') || message.includes('API_KEY')
           ? 503
@@ -808,13 +884,16 @@ async function startServer() {
     res.json({ videos });
   });
 
-  app.patch('/api/library/:id', async (req, res) => {
-    const { id } = req.params;
+  const handleLibraryProgressUpdate = async (
+    req: express.Request,
+    res: express.Response,
+  ) => {
+    const id = String(req.params.id || '');
     if (!isValidSafeId(id)) {
       res.status(400).json({ error: 'Некорректный идентификатор видео' });
       return;
     }
-    const body = req.body as Record<string, unknown>;
+    const body = (req.body ?? {}) as Record<string, unknown>;
     const watchedSeconds =
       typeof body.watchedSeconds === 'number' && Number.isFinite(body.watchedSeconds)
         ? body.watchedSeconds
@@ -825,7 +904,10 @@ async function startServer() {
       return;
     }
     res.json({ video: updated });
-  });
+  };
+
+  app.patch('/api/library/:id', handleLibraryProgressUpdate);
+  app.post('/api/library/:id/progress', handleLibraryProgressUpdate);
 
   app.delete('/api/library/:id', async (req, res) => {
     const { id } = req.params;
@@ -875,7 +957,10 @@ async function startServer() {
     res.json({ items });
   });
 
-  app.put('/api/watch-history', async (req, res) => {
+  const handleUpsertWatchHistory = async (
+    req: express.Request,
+    res: express.Response,
+  ) => {
     const body = (req.body ?? {}) as Record<string, unknown>;
     const activeUrl = typeof body.activeUrl === 'string' ? body.activeUrl.trim() : '';
     if (!activeUrl || !isSafeHttpUrl(activeUrl)) {
@@ -926,6 +1011,7 @@ async function startServer() {
         : undefined;
     const kind: WatchItemKind | undefined =
       body.kind === 'series' || body.kind === 'movie' ? body.kind : undefined;
+    const allowReset = body.allowReset === true;
     const VALID_PLATFORMS = new Set<VideoPlatform>([
       'vk',
       'rutube',
@@ -963,9 +1049,13 @@ async function startServer() {
       activeEpisodeTitle,
       watchedSeconds,
       durationSeconds,
+      allowReset,
     });
     res.json(saved);
-  });
+  };
+
+  app.put('/api/watch-history', handleUpsertWatchHistory);
+  app.post('/api/watch-history', handleUpsertWatchHistory);
 
   app.delete('/api/watch-history/:id', async (req, res) => {
     const { id } = req.params;

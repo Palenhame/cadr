@@ -11,6 +11,7 @@ import {
   Play,
   RefreshCw,
   Search,
+  Sparkles,
 } from 'lucide-react';
 import type {
   DownloadJob,
@@ -93,6 +94,9 @@ interface SearchViewProps {
   onToggleFavorite: (payload: FavoriteUpsertPayload) => void;
   onGoToLibrary: (initialFilter?: 'all' | 'favorites') => void;
   onOpenDirectUrl: () => void;
+  hasDiscoverySession?: boolean;
+  discoverySecondaryCount?: number;
+  onOpenDiscoveryMode: (initialQuery?: string) => void;
 }
 
 const SCOPE_OPTIONS: Array<{ id: SearchScope; label: string }> = [
@@ -193,6 +197,9 @@ export function SearchView({
   onToggleFavorite,
   onGoToLibrary,
   onOpenDirectUrl,
+  hasDiscoverySession = false,
+  discoverySecondaryCount = 0,
+  onOpenDiscoveryMode,
 }: SearchViewProps) {
   const [validationError, setValidationError] = useState<string | null>(null);
   const [visibleCount, setVisibleCount] = useState(24);
@@ -305,13 +312,24 @@ export function SearchView({
                     className="min-h-[48px] w-full rounded-xl border border-slate-200 bg-white py-3 pr-4 pl-11 text-base text-slate-900 placeholder:text-slate-400 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/20 focus:outline-none dark:border-slate-700/90 dark:bg-[#111827] dark:text-slate-100 dark:placeholder:text-slate-500"
                   />
                 </div>
-                <button
-                  type="submit"
-                  className="inline-flex min-h-[48px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-slate-950 px-6 py-3 text-sm font-semibold text-white transition-colors duration-150 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950 dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] dark:focus-visible:outline-blue-500"
-                >
-                  <Search className="h-4 w-4" aria-hidden="true" />
-                  <span>Найти видео</span>
-                </button>
+                <div className="flex shrink-0 flex-wrap gap-2 sm:flex-nowrap">
+                  <button
+                    type="submit"
+                    className="inline-flex min-h-[48px] flex-1 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-slate-950 px-6 py-3 text-sm font-semibold text-white transition-colors duration-150 hover:bg-slate-800 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-950 sm:flex-initial dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8] dark:focus-visible:outline-blue-500"
+                  >
+                    <Search className="h-4 w-4" aria-hidden="true" />
+                    <span>Найти видео</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="open-discovery-mode-btn"
+                    onClick={() => onOpenDiscoveryMode(query.trim() || undefined)}
+                    className="inline-flex min-h-[48px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-semibold text-slate-800 transition-colors duration-150 hover:border-[#2563EB] hover:text-[#2563EB] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#2563EB] dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100 dark:hover:border-blue-500 dark:hover:text-blue-400"
+                  >
+                    <Sparkles className="h-4 w-4 text-[#2563EB] dark:text-blue-400" aria-hidden="true" />
+                    <span>Что посмотреть</span>
+                  </button>
+                </div>
               </div>
 
               {validationError && (
@@ -446,18 +464,29 @@ export function SearchView({
                   className="min-h-[46px] w-full rounded-xl border border-slate-200 bg-white py-2.5 pr-4 pl-11 text-base text-slate-900 placeholder:text-slate-400 focus:border-[#2563EB] focus:ring-2 focus:ring-[#2563EB]/20 focus:outline-none dark:border-slate-700/90 dark:bg-[#111827] dark:text-slate-100 dark:placeholder:text-slate-500"
                 />
               </div>
-              <button
-                type="submit"
-                disabled={isSearching}
-                className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-slate-950 px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60 dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8]"
-              >
-                {isSearching ? (
-                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Search className="h-4 w-4" aria-hidden="true" />
-                )}
-                <span>{isSearching ? 'Поиск…' : 'Найти'}</span>
-              </button>
+              <div className="flex shrink-0 flex-wrap gap-2 sm:flex-nowrap">
+                <button
+                  type="submit"
+                  disabled={isSearching}
+                  className="inline-flex min-h-[46px] flex-1 shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-slate-950 px-6 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-slate-800 disabled:opacity-60 sm:flex-initial dark:bg-[#2563EB] dark:hover:bg-[#1D4ED8]"
+                >
+                  {isSearching ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <Search className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  <span>{isSearching ? 'Поиск…' : 'Найти'}</span>
+                </button>
+                <button
+                  type="button"
+                  data-testid="open-discovery-mode-btn"
+                  onClick={() => onOpenDiscoveryMode()}
+                  className="inline-flex min-h-[46px] shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-sm font-semibold text-slate-800 transition-colors hover:border-[#2563EB] hover:text-[#2563EB] dark:border-slate-700 dark:bg-[#111827] dark:text-slate-100 dark:hover:border-blue-500 dark:hover:text-blue-400"
+                >
+                  <Sparkles className="h-4 w-4 text-[#2563EB] dark:text-blue-400" aria-hidden="true" />
+                  <span>Что посмотреть</span>
+                </button>
+              </div>
             </div>
 
             {validationError && (
@@ -814,6 +843,21 @@ export function SearchView({
               </div>
 
               <div className="flex shrink-0 flex-wrap items-center gap-3">
+                {hasDiscoverySession && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenDiscoveryMode()}
+                    data-testid="return-to-discovery-btn"
+                    className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border border-blue-200 bg-blue-50/70 px-3 py-1.5 text-xs font-semibold text-[#2563EB] transition-colors hover:border-[#2563EB] hover:bg-blue-100/70 dark:border-blue-800/80 dark:bg-blue-950/40 dark:text-blue-300 dark:hover:border-blue-500 dark:hover:bg-blue-950/70"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      Вернуться к подбору
+                      {discoverySecondaryCount > 0 ? ` (${discoverySecondaryCount})` : ''}
+                    </span>
+                  </button>
+                )}
+
                 {searchResponse.titleSuggestions && searchResponse.titleSuggestions.length > 0 && (
                   <button
                     type="button"

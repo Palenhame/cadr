@@ -207,13 +207,15 @@ export function upsertWatchHistoryItem(
         ? existing.durationSeconds
         : 0;
 
-  // Preserve saved progress if a new open event fires at 0s for the exact same episode/movie
+  // Preserve saved progress if a new open or pre-resume buffering event fires at 0..4s
+  // for the exact same episode/movie (unless the user explicitly clicked "Restart from 0:00").
   const epKey = normalizeWatchUrlKey(payload.activeUrl);
   const prevEpRecord = existing?.episodeProgress?.[epKey];
+  const isAccidentalLowRead = !payload.allowReset && safeWatched <= 4;
   const resolvedWatched =
-    safeWatched === 0 && isSameActiveEpisode && existing && existing.watchedSeconds > 5
+    isAccidentalLowRead && isSameActiveEpisode && existing && existing.watchedSeconds > 5 && !existing.completed
       ? existing.watchedSeconds
-      : safeWatched === 0 && prevEpRecord && prevEpRecord.watchedSeconds > 5 && !prevEpRecord.completed
+      : isAccidentalLowRead && prevEpRecord && prevEpRecord.watchedSeconds > 5 && !prevEpRecord.completed
         ? prevEpRecord.watchedSeconds
         : safeWatched;
 
@@ -364,4 +366,72 @@ export function getSavedEpisodeProgress(
     };
   }
   return undefined;
+}
+
+export interface LocalWatchBackupEntry {
+  id: string;
+  activeUrl: string;
+  watchedSeconds: number;
+  durationSeconds: number;
+  updatedAt: string;
+}
+
+/**
+ * Reconciles server watch history with a local browser backup (captured via localStorage
+ * right before tab close/backgrounding), adopting any newer local timestamp so the user
+ * never loses their stop point if a background network flush was cut short.
+ */
+export function reconcileWatchHistoryWithLocalBackup(
+  serverItems: WatchHistoryItem[],
+  backups: Record<string, LocalWatchBackupEntry>,
+): WatchHistoryItem[] {
+  if (!backups || Object.keys(backups).length === 0) return serverItems;
+  return serverItems.map((item) => {
+    const backup = backups[item.id];
+    if (!backup) return item;
+    if (normalizeWatchUrlKey(backup.activeUrl) !== normalizeWatchUrlKey(item.activeUrl)) {
+      return item;
+    }
+    const serverTs = new Date(item.updatedAt).getTime() || 0;
+    const backupTs = new Date(backup.updatedAt).getTime() || 0;
+    const backupSec = Math.max(0, Math.floor(backup.watchedSeconds || 0));
+    const bestDur =
+      backup.durationSeconds > 0 && item.durationSeconds <= 0
+        ? Math.floor(backup.durationSeconds)
+        : item.durationSeconds;
+
+    // Adopt backup if it is strictly newer, or if server is stuck at <= 4s while backup has real progress
+    const shouldAdopt =
+      (backupTs > serverTs && (backupSec > 4 || backupSec !== item.watchedSeconds)) ||
+      (item.watchedSeconds <= 4 && backupSec > 5 && !item.completed);
+
+    if (!shouldAdopt) return item;
+
+    const epKey = normalizeWatchUrlKey(item.activeUrl);
+    const nextEpProgress = item.episodeProgress
+      ? {
+          ...item.episodeProgress,
+          ...(epKey && item.episodeProgress[epKey]
+            ? {
+                [epKey]: {
+                  ...item.episodeProgress[epKey],
+                  watchedSeconds: backupSec,
+                  durationSeconds: bestDur || item.episodeProgress[epKey].durationSeconds,
+                  completed: isWatchCompleted(backupSec, bestDur || item.episodeProgress[epKey].durationSeconds),
+                  updatedAt: backup.updatedAt,
+                },
+              }
+            : {}),
+        }
+      : undefined;
+
+    return {
+      ...item,
+      watchedSeconds: backupSec,
+      durationSeconds: bestDur,
+      completed: isWatchCompleted(backupSec, bestDur),
+      episodeProgress: nextEpProgress,
+      updatedAt: backupTs > serverTs ? backup.updatedAt : item.updatedAt,
+    };
+  });
 }

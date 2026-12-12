@@ -6,6 +6,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
 import type {
+  DiscoveryChatHistoryTurn,
+  DiscoveryChatMessage,
+  DiscoveryTitleCard,
   DownloadJob,
   DriveOffloadJob,
   EconomyMode,
@@ -26,6 +29,10 @@ import type {
   WatchPlaybackContext,
 } from './shared/types';
 import {
+  mergeDiscoverySecondaryPool,
+  shouldTriggerDiscoveryMode,
+} from './shared/discoveryChat';
+import {
   isUrlFavorited,
   toggleFavoriteItem,
 } from './shared/favorites';
@@ -34,6 +41,8 @@ import {
   extractEpisodeNumberFromTitle,
   findEpisodeNeighbors,
   getSavedEpisodeProgress,
+  type LocalWatchBackupEntry,
+  reconcileWatchHistoryWithLocalBackup,
   removeWatchHistoryItem,
   upsertWatchHistoryItem,
 } from './shared/watchHistory';
@@ -45,6 +54,7 @@ import {
   apiCreateDriveStreamSession,
   apiDeleteLibraryVideo,
   apiDeleteWatchHistory,
+  apiDiscoveryChatTurn,
   apiFetchDownloads,
   apiFetchDriveOffloads,
   apiFetchEpisodes,
@@ -76,10 +86,64 @@ import { VideoPlayerModal } from './components/VideoPlayerModal';
 import { DirectUrlModal } from './components/DirectUrlModal';
 import { EpisodePickerModal } from './components/EpisodePickerModal';
 import { VideoPreviewModal } from './components/VideoPreviewModal';
+import { DiscoveryModeView } from './components/DiscoveryModeView';
+import { DiscoveryChatDrawer } from './components/DiscoveryChatDrawer';
 
 interface Notice {
   text: string;
   tone: 'info' | 'error';
+}
+
+const WATCH_BACKUP_STORAGE_KEY = 'kadr-watch-progress-backup-v1';
+const LIBRARY_BACKUP_STORAGE_KEY = 'kadr-library-progress-backup-v1';
+
+function readWatchBackups(): Record<string, LocalWatchBackupEntry> {
+  try {
+    const raw = localStorage.getItem(WATCH_BACKUP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeWatchBackup(entry: LocalWatchBackupEntry): void {
+  try {
+    const map = readWatchBackups();
+    map[entry.id] = entry;
+    const keys = Object.keys(map);
+    if (keys.length > 80) {
+      keys
+        .sort((a, b) => (map[b]?.updatedAt || '').localeCompare(map[a]?.updatedAt || ''))
+        .slice(80)
+        .forEach((k) => delete map[k]);
+    }
+    localStorage.setItem(WATCH_BACKUP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readLibraryProgressBackups(): Record<string, { seconds: number; updatedAt: number }> {
+  try {
+    const raw = localStorage.getItem(LIBRARY_BACKUP_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeLibraryProgressBackup(videoId: string, seconds: number): void {
+  try {
+    const map = readLibraryProgressBackups();
+    map[videoId] = { seconds: Math.max(0, Math.floor(seconds)), updatedAt: Date.now() };
+    localStorage.setItem(LIBRARY_BACKUP_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 export default function App() {
@@ -100,6 +164,19 @@ export default function App() {
   const [clarifications, setClarifications] = useState<SearchClarificationTurn[]>([]);
   const [selectedTitle, setSelectedTitle] = useState<SelectedTitlePick | null>(null);
   const searchAbortRef = useRef<AbortController | null>(null);
+
+  // Dedicated "What to Watch" Discovery Chat Mode state
+  const [isDiscoveryActive, setIsDiscoveryActive] = useState(false);
+  const [isDiscoveryDrawerOpen, setIsDiscoveryDrawerOpen] = useState(false);
+  const [discoveryMessages, setDiscoveryMessages] = useState<DiscoveryChatMessage[]>([]);
+  const [discoverySecondaryTitles, setDiscoverySecondaryTitles] = useState<DiscoveryTitleCard[]>([]);
+  const [isDiscoveryLoading, setIsDiscoveryLoading] = useState(false);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const discoveryAbortRef = useRef<AbortController | null>(null);
+  const discoveryMessagesRef = useRef<DiscoveryChatMessage[]>([]);
+  discoveryMessagesRef.current = discoveryMessages;
+  const discoverySecondaryRef = useRef<DiscoveryTitleCard[]>([]);
+  discoverySecondaryRef.current = discoverySecondaryTitles;
 
   // Persistent data state
   const [library, setLibrary] = useState<LibraryVideo[]>([]);
@@ -159,6 +236,7 @@ export default function App() {
 
   const prevCompletedIdsRef = useRef<Set<string>>(new Set());
   const prevCompletedOffloadsRef = useRef<Set<string>>(new Set());
+  const watchHistorySaveSeqRef = useRef<number>(0);
 
   const showNotice = useCallback((text: string, tone: 'info' | 'error' = 'info') => {
     setNotice({ text, tone });
@@ -171,8 +249,20 @@ export default function App() {
         apiFetchWatchHistory().catch(() => [] as WatchHistoryItem[]),
         apiFetchFavorites().catch(() => [] as FavoriteItem[]),
       ]);
-      setLibrary(items);
-      setWatchHistory(history);
+      const libBackups = readLibraryProgressBackups();
+      const mergedLibrary = items.map((v) => {
+        const b = libBackups[v.id];
+        if (b && b.seconds > 5 && v.watchedSeconds <= 4) {
+          return { ...v, watchedSeconds: b.seconds };
+        }
+        return v;
+      });
+      const reconciledHistory = reconcileWatchHistoryWithLocalBackup(
+        history,
+        readWatchBackups(),
+      );
+      setLibrary(mergedLibrary);
+      setWatchHistory(reconciledHistory);
       setFavorites(favs);
     } catch {
       // Ignore transient refresh failure
@@ -280,6 +370,132 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [notice]);
 
+  const sendDiscoveryTurn = useCallback(
+    async (userText: string, options?: { reuseLastUserMessage?: boolean }) => {
+      const cleanText = userText.trim();
+      if (!cleanText) return;
+
+      discoveryAbortRef.current?.abort();
+      const controller = new AbortController();
+      discoveryAbortRef.current = controller;
+
+      const baseMessages = discoveryMessagesRef.current;
+      const nextMessages: DiscoveryChatMessage[] = options?.reuseLastUserMessage
+        ? baseMessages
+        : [
+            ...baseMessages,
+            {
+              id: `disc_u_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+              role: 'user',
+              text: cleanText,
+              createdAt: new Date().toISOString(),
+            },
+          ];
+
+      if (!options?.reuseLastUserMessage) {
+        discoveryMessagesRef.current = nextMessages;
+        setDiscoveryMessages(nextMessages);
+      }
+
+      setIsDiscoveryLoading(true);
+      setDiscoveryError(null);
+
+      const historyPayload: DiscoveryChatHistoryTurn[] = nextMessages.map((msg) => ({
+        role: msg.role,
+        text: msg.text,
+        ...(msg.topPicks && msg.topPicks.length > 0
+          ? { topTitles: msg.topPicks.map((p) => p.title) }
+          : {}),
+      }));
+
+      const allExistingTopPicks = nextMessages.flatMap((m) => m.topPicks ?? []);
+      const shownTopTitles = Array.from(new Set(allExistingTopPicks.map((p) => p.title)));
+      const shownSecondaryTitles = discoverySecondaryRef.current.map((s) => s.title);
+
+      try {
+        const res = await apiDiscoveryChatTurn(
+          {
+            messages: historyPayload,
+            scope,
+            shownTopTitles,
+            shownSecondaryTitles,
+          },
+          controller.signal,
+        );
+        if (controller.signal.aborted) return;
+
+        const assistantMessage: DiscoveryChatMessage = {
+          id: `disc_a_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          role: 'assistant',
+          text: res.assistantMessage,
+          topPicks: res.topPicks,
+          question: res.question,
+          options: res.options,
+          createdAt: new Date().toISOString(),
+        };
+
+        const updatedMessages = [...nextMessages, assistantMessage];
+        discoveryMessagesRef.current = updatedMessages;
+        setDiscoveryMessages(updatedMessages);
+
+        const allTopAcrossChat = updatedMessages.flatMap((m) => m.topPicks ?? []);
+        const mergedSecondary = mergeDiscoverySecondaryPool(
+          discoverySecondaryRef.current,
+          res.secondaryPicks,
+          allTopAcrossChat,
+        );
+        discoverySecondaryRef.current = mergedSecondary;
+        setDiscoverySecondaryTitles(mergedSecondary);
+        void refreshStats();
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        setDiscoveryError(
+          err instanceof Error ? err.message : 'Не удалось подобрать тайтлы. Попробуйте ещё раз.',
+        );
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsDiscoveryLoading(false);
+        }
+      }
+    },
+    [scope, refreshStats],
+  );
+
+  const handleOpenDiscoveryMode = useCallback(
+    (initialPrompt?: string) => {
+      setActiveTab('search');
+      setIsDiscoveryActive(true);
+      setIsDiscoveryDrawerOpen(true);
+      const cleanPrompt = initialPrompt?.trim();
+      if (cleanPrompt) {
+        const lastMsg = discoveryMessagesRef.current[discoveryMessagesRef.current.length - 1];
+        if (!lastMsg || lastMsg.role !== 'user' || lastMsg.text.trim() !== cleanPrompt) {
+          void sendDiscoveryTurn(cleanPrompt);
+        }
+      }
+    },
+    [sendDiscoveryTurn],
+  );
+
+  const handleRetryDiscoveryTurn = useCallback(() => {
+    const lastUser = [...discoveryMessagesRef.current]
+      .reverse()
+      .find((m) => m.role === 'user');
+    if (lastUser) {
+      void sendDiscoveryTurn(lastUser.text, { reuseLastUserMessage: true });
+    }
+  }, [sendDiscoveryTurn]);
+
+  const handleResetDiscoverySession = useCallback(() => {
+    discoveryAbortRef.current?.abort();
+    discoveryMessagesRef.current = [];
+    discoverySecondaryRef.current = [];
+    setDiscoveryMessages([]);
+    setDiscoverySecondaryTitles([]);
+    setDiscoveryError(null);
+    setIsDiscoveryLoading(false);
+  }, []);
+
   const handleSearch = useCallback(
     async (override?: {
       query?: string;
@@ -287,6 +503,7 @@ export default function App() {
       forceRefresh?: boolean;
       clarifications?: SearchClarificationTurn[];
       selectedTitle?: SelectedTitlePick | null;
+      skipDiscoveryAuto?: boolean;
     }) => {
       const targetQuery = (override?.query ?? query).trim();
       if (!targetQuery) return;
@@ -301,6 +518,20 @@ export default function App() {
           : override?.forceRefresh && !override?.query
             ? selectedTitle
             : null;
+
+      // Auto-launch dedicated "What to Watch" Discovery Chat Mode on broad/open-ended queries
+      if (
+        !activeSelectedTitle &&
+        activeClarifications.length === 0 &&
+        targetMode !== 'direct' &&
+        !override?.skipDiscoveryAuto &&
+        !override?.forceRefresh &&
+        shouldTriggerDiscoveryMode(targetQuery)
+      ) {
+        handleOpenDiscoveryMode(targetQuery);
+        return;
+      }
+
       setClarifications(activeClarifications);
       setSelectedTitle(activeSelectedTitle);
 
@@ -379,7 +610,7 @@ export default function App() {
         }
       }
     },
-    [query, scope, economyMode, selectedTitle, refreshStats],
+    [query, scope, economyMode, selectedTitle, refreshStats, handleOpenDiscoveryMode],
   );
 
   const handleClarifySearch = useCallback(
@@ -516,9 +747,19 @@ export default function App() {
         query: targetQuery,
         clarifications: [],
         selectedTitle: picked,
+        skipDiscoveryAuto: true,
       });
     },
     [handleSearch],
+  );
+
+  const handleSelectDiscoveryTitle = useCallback(
+    (card: DiscoveryTitleCard) => {
+      setIsDiscoveryDrawerOpen(false);
+      setIsDiscoveryActive(false);
+      handleSelectTitleSuggestion(card);
+    },
+    [handleSelectTitleSuggestion],
   );
 
   const handleSearchDeeper = useCallback(async () => {
@@ -893,30 +1134,49 @@ export default function App() {
   );
 
   const handleSaveWatchProgress = useCallback(
-    (videoId: string, seconds: number) => {
+    (videoId: string, seconds: number, options?: { keepalive?: boolean }) => {
+      const safeSec = Math.max(0, Math.floor(seconds));
+      writeLibraryProgressBackup(videoId, safeSec);
       setLibrary((prev) =>
         prev.map((item) =>
           item.id === videoId
-            ? { ...item, watchedSeconds: Math.floor(seconds) }
+            ? { ...item, watchedSeconds: safeSec }
             : item,
         ),
       );
-      void apiUpdateWatchProgress(videoId, seconds);
+      void apiUpdateWatchProgress(videoId, safeSec, options);
     },
     [],
   );
 
   const handleSaveWatchHistory = useCallback(
     (payload: WatchHistoryUpsertPayload, options?: { keepalive?: boolean }) => {
-      setWatchHistory((prev) => upsertWatchHistoryItem(prev, payload).items);
+      watchHistorySaveSeqRef.current += 1;
+      const mySeq = watchHistorySaveSeqRef.current;
+
+      setWatchHistory((prev) => {
+        const res = upsertWatchHistoryItem(prev, payload);
+        writeWatchBackup({
+          id: res.item.id,
+          activeUrl: res.item.activeUrl,
+          watchedSeconds: res.item.watchedSeconds,
+          durationSeconds: res.item.durationSeconds,
+          updatedAt: res.item.updatedAt,
+        });
+        return res.items;
+      });
+
       void apiUpsertWatchHistory(payload, options)
         .then((res) => {
-          if (Array.isArray(res.items)) {
-            setWatchHistory(res.items);
+          // Only apply server response if no newer local save occurred while in flight
+          if (mySeq === watchHistorySaveSeqRef.current && Array.isArray(res.items)) {
+            setWatchHistory(
+              reconcileWatchHistoryWithLocalBackup(res.items, readWatchBackups()),
+            );
           }
         })
         .catch(() => {
-          // Keep optimistic local state on transient network error
+          // Keep optimistic local state & localStorage backup on transient network error
         });
     },
     [],
@@ -1107,12 +1367,22 @@ export default function App() {
   ).length;
   const totalMediaCount = watchHistory.length + favorites.length + library.length;
 
+  const discoveryTopPicksCount = discoveryMessages.reduce(
+    (sum, msg) => sum + (msg.topPicks?.length ?? 0),
+    0,
+  );
+  const hasDiscoverySession =
+    discoveryMessages.length > 0 || discoverySecondaryTitles.length > 0;
+
   return (
     <div className="flex min-h-screen flex-col bg-[#F8F9FB] text-slate-900 transition-colors duration-200 dark:bg-[#0B0F17] dark:text-slate-100">
       <TopBar
         activeTab={activeTab}
         onSelectTab={(tab) => {
           if (tab === 'library') setLibraryInitialFilter('all');
+          if (tab !== 'search') {
+            setIsDiscoveryDrawerOpen(false);
+          }
           setActiveTab(tab);
         }}
         libraryCount={totalMediaCount}
@@ -1146,7 +1416,23 @@ export default function App() {
       )}
 
       <main className="mx-auto w-full max-w-[1200px] flex-1 px-4 py-8 sm:px-6 sm:py-10">
-        {activeTab === 'search' && (
+        {activeTab === 'search' && isDiscoveryActive && (
+          <DiscoveryModeView
+            secondaryTitles={discoverySecondaryTitles}
+            topPicksCount={discoveryTopPicksCount}
+            messagesCount={discoveryMessages.length}
+            isDrawerOpen={isDiscoveryDrawerOpen}
+            isLoading={isDiscoveryLoading}
+            onOpenDrawer={() => setIsDiscoveryDrawerOpen(true)}
+            onExitDiscovery={() => {
+              setIsDiscoveryDrawerOpen(false);
+              setIsDiscoveryActive(false);
+            }}
+            onSelectTitle={handleSelectDiscoveryTitle}
+          />
+        )}
+
+        {activeTab === 'search' && !isDiscoveryActive && (
           <SearchView
             query={query}
             onQueryChange={setQuery}
@@ -1185,6 +1471,9 @@ export default function App() {
             onToggleFavorite={handleToggleFavorite}
             onGoToLibrary={(initialFilter) => handleOpenLibraryWithFilter(initialFilter ?? 'all')}
             onOpenDirectUrl={() => setIsDirectModalOpen(true)}
+            hasDiscoverySession={hasDiscoverySession}
+            discoverySecondaryCount={discoverySecondaryTitles.length}
+            onOpenDiscoveryMode={handleOpenDiscoveryMode}
           />
         )}
 
@@ -1321,6 +1610,19 @@ export default function App() {
         defaultQuality={quality}
         onClose={() => setIsDirectModalOpen(false)}
         onSubmit={handleDirectDownload}
+      />
+
+      <DiscoveryChatDrawer
+        isOpen={activeTab === 'search' && isDiscoveryActive && isDiscoveryDrawerOpen}
+        onClose={() => setIsDiscoveryDrawerOpen(false)}
+        messages={discoveryMessages}
+        secondaryCount={discoverySecondaryTitles.length}
+        isLoading={isDiscoveryLoading}
+        error={discoveryError}
+        onSendMessage={(text) => void sendDiscoveryTurn(text)}
+        onRetryLast={handleRetryDiscoveryTurn}
+        onResetSession={handleResetDiscoverySession}
+        onSelectTitle={handleSelectDiscoveryTitle}
       />
     </div>
   );

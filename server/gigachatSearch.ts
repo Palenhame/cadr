@@ -418,7 +418,7 @@ async function sendGigaChatModelRequest(params: {
   };
 }
 
-async function callGigaChatCompletion(params: {
+export async function callGigaChatCompletion(params: {
   messages: GigaChatMessage[];
   temperature?: number;
   maxTokens?: number;

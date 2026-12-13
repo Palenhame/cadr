@@ -1,0 +1,33 @@
+{
+  "name": "Кадр — Просмотр видео без рекламы",
+  "short_name": "Кадр",
+  "description": "Поиск и просмотр фильмов, мультфильмов и аниме без рекламы с выбором серий и локальной медиатекой.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B0F17",
+  "theme_color": "#0B0F17",
+  "lang": "ru",
+  "scope": "/",
+  "id": "/",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "/icons/kadr-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/kadr-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/kadr-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

@@ -411,3 +411,50 @@ export function shouldStartAutoNextCountdown(params: {
   if (params.sleepPreset === 'end_of_video') return false;
   return true;
 }
+
+export const PIP_FULLSCREEN_RECENT_WINDOW_MS = 4000;
+
+export interface PiPFullscreenRestoreInput {
+  isFullscreenNow: boolean;
+  lastUnexpectedFullscreenExitAt: number;
+  lastExplicitExitFullscreenAt: number;
+  nowMs: number;
+  wasBackgroundedInPiP: boolean;
+  isAndroid: boolean;
+}
+
+/**
+ * Determines whether returning from Picture-in-Picture / background tab should restore fullscreen.
+ * Handles Android Chrome's event order where pressing Home exits fullscreen right before
+ * `enterpictureinpicture` / `visibilitychange(hidden)` fire, as well as returning via the
+ * Android PiP window's "Return to tab" button.
+ */
+export function shouldRestoreFullscreenAfterPiP(input: PiPFullscreenRestoreInput): boolean {
+  const {
+    isFullscreenNow,
+    lastUnexpectedFullscreenExitAt,
+    lastExplicitExitFullscreenAt,
+    nowMs,
+    wasBackgroundedInPiP,
+    isAndroid,
+  } = input;
+
+  if (lastExplicitExitFullscreenAt > 0 && nowMs - lastExplicitExitFullscreenAt < 1500) {
+    return false;
+  }
+
+  if (isFullscreenNow) return true;
+
+  if (
+    lastUnexpectedFullscreenExitAt > 0 &&
+    nowMs - lastUnexpectedFullscreenExitAt <= PIP_FULLSCREEN_RECENT_WINDOW_MS
+  ) {
+    return true;
+  }
+
+  if (isAndroid && wasBackgroundedInPiP) {
+    return true;
+  }
+
+  return false;
+}

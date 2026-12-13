@@ -16,6 +16,7 @@ import {
   selectLightweightPreviewSource,
   parseAutoPlayPreference,
   shouldStartAutoNextCountdown,
+  shouldRestoreFullscreenAfterPiP,
 } from './playerEnhancements';
 
 test('parseSubtitleText parses SRT with BOM, commas, HTML tags and multi-line cues', () => {
@@ -233,5 +234,72 @@ test('shouldStartAutoNextCountdown honors next episode availability, toggle, and
   assert.equal(
     shouldStartAutoNextCountdown({ hasNextEpisode: false, autoPlayNext: true, sleepPreset: 'off' }),
     false,
+  );
+});
+
+test('shouldRestoreFullscreenAfterPiP handles Android Home-button order, background PiP, and explicit exits', () => {
+  // Android exited fullscreen 400ms before PiP/hidden fired
+  assert.equal(
+    shouldRestoreFullscreenAfterPiP({
+      isFullscreenNow: false,
+      lastUnexpectedFullscreenExitAt: 10_000,
+      lastExplicitExitFullscreenAt: 0,
+      nowMs: 10_400,
+      wasBackgroundedInPiP: true,
+      isAndroid: true,
+    }),
+    true,
+  );
+
+  // Android returning from minimized browser PiP even if fullscreen lost >4s ago
+  assert.equal(
+    shouldRestoreFullscreenAfterPiP({
+      isFullscreenNow: false,
+      lastUnexpectedFullscreenExitAt: 0,
+      lastExplicitExitFullscreenAt: 0,
+      nowMs: 25_000,
+      wasBackgroundedInPiP: true,
+      isAndroid: true,
+    }),
+    true,
+  );
+
+  // User explicitly tapped Exit Fullscreen -> do not hijack back to fullscreen
+  assert.equal(
+    shouldRestoreFullscreenAfterPiP({
+      isFullscreenNow: false,
+      lastUnexpectedFullscreenExitAt: 0,
+      lastExplicitExitFullscreenAt: 10_000,
+      nowMs: 10_500,
+      wasBackgroundedInPiP: true,
+      isAndroid: true,
+    }),
+    false,
+  );
+
+  // Desktop inline PiP without prior fullscreen -> stay inline
+  assert.equal(
+    shouldRestoreFullscreenAfterPiP({
+      isFullscreenNow: false,
+      lastUnexpectedFullscreenExitAt: 0,
+      lastExplicitExitFullscreenAt: 0,
+      nowMs: 20_000,
+      wasBackgroundedInPiP: true,
+      isAndroid: false,
+    }),
+    false,
+  );
+
+  // Desktop fullscreen -> PiP -> restore fullscreen
+  assert.equal(
+    shouldRestoreFullscreenAfterPiP({
+      isFullscreenNow: true,
+      lastUnexpectedFullscreenExitAt: 0,
+      lastExplicitExitFullscreenAt: 0,
+      nowMs: 20_000,
+      wasBackgroundedInPiP: false,
+      isAndroid: false,
+    }),
+    true,
   );
 });

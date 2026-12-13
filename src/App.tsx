@@ -88,6 +88,8 @@ import { EpisodePickerModal } from './components/EpisodePickerModal';
 import { VideoPreviewModal } from './components/VideoPreviewModal';
 import { DiscoveryModeView } from './components/DiscoveryModeView';
 import { DiscoveryChatDrawer } from './components/DiscoveryChatDrawer';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { getThemeColorHex } from './shared/pwaUtils';
 
 interface Notice {
   text: string;
@@ -205,6 +207,10 @@ export default function App() {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
+    }
+    const themeMeta = document.querySelector('meta[name="theme-color"]');
+    if (themeMeta) {
+      themeMeta.setAttribute('content', getThemeColorHex(theme));
     }
     try {
       localStorage.setItem('kadr-theme', theme);
@@ -1656,6 +1662,8 @@ export default function App() {
         onResetSession={handleResetDiscoverySession}
         onSelectTitle={handleSelectDiscoveryTitle}
       />
+
+      <OfflineIndicator />
     </div>
   );
 }

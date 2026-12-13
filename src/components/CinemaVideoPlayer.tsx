@@ -68,6 +68,7 @@ import {
   resolveActiveSkipAction,
   resolvePiPMode,
   selectLightweightPreviewSource,
+  shouldRestoreFullscreenAfterPiP,
   shouldStartAutoNextCountdown,
   type PiPModeStrategy,
   type SleepTimerPreset,
@@ -233,9 +234,23 @@ export function CinemaVideoPlayer({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isExpandedFullscreen, setIsExpandedFullscreen] = useState(false);
   const [pipStrategy, setPipStrategy] = useState<PiPModeStrategy>('unsupported');
   const [isPipActive, setIsPipActive] = useState(false);
   const [fitMode, setFitMode] = useState<PlayerFitMode>('contain');
+
+  const isAndroidDevice = useMemo(
+    () => typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent || ''),
+    [],
+  );
+  const wasFullscreenRef = useRef(false);
+  const lastUnexpectedFsExitAtRef = useRef(0);
+  const lastExplicitExitFsAtRef = useRef(0);
+  const isPipActiveRef = useRef(false);
+  const wasBackgroundedInPiPRef = useRef(false);
+  const shouldRestoreFullscreenOnReturnRef = useRef(false);
+  const pendingNativeFsUpgradeRef = useRef(false);
+  const effectiveFullscreen = isFullscreen || isExpandedFullscreen;
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -356,10 +371,58 @@ export function CinemaVideoPlayer({
     );
 
     if (!el) return;
-    const onEnterPiP = () => setIsPipActive(true);
-    const onLeavePiP = () => setIsPipActive(false);
+    const onEnterPiP = () => {
+      setIsPipActive(true);
+      isPipActiveRef.current = true;
+      if (document.visibilityState === 'hidden') {
+        wasBackgroundedInPiPRef.current = true;
+      }
+      const now = Date.now();
+      if (
+        shouldRestoreFullscreenAfterPiP({
+          isFullscreenNow: wasFullscreenRef.current,
+          lastUnexpectedFullscreenExitAt: lastUnexpectedFsExitAtRef.current,
+          lastExplicitExitFullscreenAt: lastExplicitExitFsAtRef.current,
+          nowMs: now,
+          wasBackgroundedInPiP: wasBackgroundedInPiPRef.current,
+          isAndroid: isAndroidDevice,
+        })
+      ) {
+        shouldRestoreFullscreenOnReturnRef.current = true;
+      }
+    };
+    const onLeavePiP = () => {
+      setIsPipActive(false);
+      isPipActiveRef.current = false;
+      const now = Date.now();
+      const wantsRestore =
+        shouldRestoreFullscreenOnReturnRef.current ||
+        shouldRestoreFullscreenAfterPiP({
+          isFullscreenNow: wasFullscreenRef.current,
+          lastUnexpectedFullscreenExitAt: lastUnexpectedFsExitAtRef.current,
+          lastExplicitExitFullscreenAt: lastExplicitExitFsAtRef.current,
+          nowMs: now,
+          wasBackgroundedInPiP: wasBackgroundedInPiPRef.current,
+          isAndroid: isAndroidDevice,
+        });
+
+      if (wantsRestore) {
+        if (document.visibilityState === 'visible') {
+          shouldRestoreFullscreenOnReturnRef.current = false;
+          wasBackgroundedInPiPRef.current = false;
+          void restoreFullscreenRef.current();
+        } else {
+          // Tab is still transitioning to foreground; visibilitychange will restore immediately
+          shouldRestoreFullscreenOnReturnRef.current = true;
+        }
+      } else {
+        wasBackgroundedInPiPRef.current = false;
+      }
+    };
     const onWebkitModeChange = () => {
-      setIsPipActive(el.webkitPresentationMode === 'picture-in-picture');
+      const active = el.webkitPresentationMode === 'picture-in-picture';
+      setIsPipActive(active);
+      isPipActiveRef.current = active;
     };
     el.addEventListener('enterpictureinpicture', onEnterPiP);
     el.addEventListener('leavepictureinpicture', onLeavePiP);
@@ -369,7 +432,7 @@ export function CinemaVideoPlayer({
       el.removeEventListener('leavepictureinpicture', onLeavePiP);
       el.removeEventListener('webkitpresentationmodechanged', onWebkitModeChange);
     };
-  }, [videoRef, sourceIdentity]);
+  }, [videoRef, sourceIdentity, isAndroidDevice]);
 
   // Lightweight timeline frame thumbnail extractor (lazy-initialized only when scrubbing!)
   const previewSource = useMemo(
@@ -404,19 +467,60 @@ export function CinemaVideoPlayer({
     };
   }, [previewSource]);
 
-  // Sync fullscreen state across standard & WebKit browsers
+  // Sync fullscreen state across standard & WebKit browsers + track background/PiP transitions
   useEffect(() => {
     const syncFs = () => {
       const doc = document as Document & { webkitFullscreenElement?: Element | null };
-      setIsFullscreen(Boolean(document.fullscreenElement || doc.webkitFullscreenElement));
+      const nowFs = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
+      if (wasFullscreenRef.current && !nowFs) {
+        const now = Date.now();
+        if (now - lastExplicitExitFsAtRef.current >= 1500) {
+          lastUnexpectedFsExitAtRef.current = now;
+        }
+      }
+      if (nowFs) {
+        setIsExpandedFullscreen(false);
+        pendingNativeFsUpgradeRef.current = false;
+      }
+      wasFullscreenRef.current = nowFs;
+      setIsFullscreen(nowFs);
+    };
+    const onVisibilityChange = () => {
+      const now = Date.now();
+      if (document.visibilityState === 'hidden') {
+        if (isPipActiveRef.current || Boolean(document.pictureInPictureElement)) {
+          wasBackgroundedInPiPRef.current = true;
+        }
+        if (
+          shouldRestoreFullscreenAfterPiP({
+            isFullscreenNow: wasFullscreenRef.current || isExpandedFullscreen,
+            lastUnexpectedFullscreenExitAt: lastUnexpectedFsExitAtRef.current,
+            lastExplicitExitFullscreenAt: lastExplicitExitFsAtRef.current,
+            nowMs: now,
+            wasBackgroundedInPiP: wasBackgroundedInPiPRef.current,
+            isAndroid: isAndroidDevice,
+          })
+        ) {
+          shouldRestoreFullscreenOnReturnRef.current = true;
+        }
+      } else if (document.visibilityState === 'visible') {
+        const stillInPiP = Boolean(document.pictureInPictureElement) || isPipActiveRef.current;
+        if (shouldRestoreFullscreenOnReturnRef.current && !stillInPiP) {
+          shouldRestoreFullscreenOnReturnRef.current = false;
+          wasBackgroundedInPiPRef.current = false;
+          void restoreFullscreenRef.current();
+        }
+      }
     };
     document.addEventListener('fullscreenchange', syncFs);
     document.addEventListener('webkitfullscreenchange', syncFs);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       document.removeEventListener('fullscreenchange', syncFs);
       document.removeEventListener('webkitfullscreenchange', syncFs);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, []);
+  }, [isAndroidDevice, isExpandedFullscreen]);
 
   // Cleanup timers on unmount & clear speed boost if window loses focus mid-press
   useEffect(() => {
@@ -606,43 +710,111 @@ export function CinemaVideoPlayer({
     wakeControls();
   }, [videoRef, volume, flashCenterFeedback, wakeControls]);
 
-  const toggleFullscreen = useCallback(async () => {
-    const target = fullscreenTargetRef?.current || internalStageRef.current;
-    const videoEl = videoRef.current as
-      | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
-      | null;
-    if (!target) return;
+  const requestFullscreenWithFallback = useCallback(
+    async (allowExpandedFallback: boolean) => {
+      const target = fullscreenTargetRef?.current || internalStageRef.current;
+      const videoEl = videoRef.current as
+        | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
+        | null;
+      if (!target) return;
 
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      if (document.fullscreenElement || doc.webkitFullscreenElement) {
+        setIsExpandedFullscreen(false);
+        pendingNativeFsUpgradeRef.current = false;
+        return;
+      }
+
+      if (typeof target.requestFullscreen === 'function') {
+        try {
+          await target.requestFullscreen({ navigationUI: 'hide' });
+          setIsExpandedFullscreen(false);
+          pendingNativeFsUpgradeRef.current = false;
+          return;
+        } catch {
+          try {
+            await target.requestFullscreen();
+            setIsExpandedFullscreen(false);
+            pendingNativeFsUpgradeRef.current = false;
+            return;
+          } catch {
+            // Android Chrome often blocks requestFullscreen() when returning from OS PiP
+            // without an in-page user gesture; fall back immediately to edge-to-edge viewport
+            // fullscreen and silently promote to native fullscreen on the very first tap.
+            if (allowExpandedFallback) {
+              setIsExpandedFullscreen(true);
+              pendingNativeFsUpgradeRef.current = true;
+              return;
+            }
+          }
+        }
+      }
+
+      if (allowExpandedFallback) {
+        setIsExpandedFullscreen(true);
+        pendingNativeFsUpgradeRef.current = true;
+        return;
+      }
+
+      if (typeof videoEl?.webkitEnterFullscreen === 'function') {
+        try {
+          videoEl.webkitEnterFullscreen();
+        } catch {
+          // Ignore iOS Safari fullscreen restrictions
+        }
+      }
+    },
+    [fullscreenTargetRef, videoRef],
+  );
+
+  const restoreFullscreenRef = useRef<() => Promise<void>>(async () => {});
+  useEffect(() => {
+    restoreFullscreenRef.current = () => requestFullscreenWithFallback(true);
+  }, [requestFullscreenWithFallback]);
+
+  const promoteExpandedFullscreenToNative = useCallback(() => {
+    if (!pendingNativeFsUpgradeRef.current || !isExpandedFullscreen || isFullscreen) return;
+    pendingNativeFsUpgradeRef.current = false;
+    const target = fullscreenTargetRef?.current || internalStageRef.current;
+    if (target && typeof target.requestFullscreen === 'function') {
+      void target
+        .requestFullscreen({ navigationUI: 'hide' })
+        .then(() => {
+          setIsExpandedFullscreen(false);
+        })
+        .catch(() => {
+          void target
+            .requestFullscreen()
+            .then(() => setIsExpandedFullscreen(false))
+            .catch(() => {
+              // Stay cleanly in edge-to-edge expanded fullscreen if OS declines
+            });
+        });
+    }
+  }, [fullscreenTargetRef, isExpandedFullscreen, isFullscreen]);
+
+  const toggleFullscreen = useCallback(async () => {
     const doc = document as Document & {
       webkitFullscreenElement?: Element | null;
       webkitExitFullscreen?: () => Promise<void> | void;
     };
+    const isNativeFs = Boolean(document.fullscreenElement || doc.webkitFullscreenElement);
 
-    if (document.fullscreenElement || doc.webkitFullscreenElement) {
-      if (typeof document.exitFullscreen === 'function') {
+    if (isNativeFs || isExpandedFullscreen) {
+      lastExplicitExitFsAtRef.current = Date.now();
+      shouldRestoreFullscreenOnReturnRef.current = false;
+      pendingNativeFsUpgradeRef.current = false;
+      setIsExpandedFullscreen(false);
+      if (document.fullscreenElement && typeof document.exitFullscreen === 'function') {
         await document.exitFullscreen().catch(() => {});
-      } else if (typeof doc.webkitExitFullscreen === 'function') {
+      } else if (doc.webkitFullscreenElement && typeof doc.webkitExitFullscreen === 'function') {
         await Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
       }
       return;
     }
 
-    if (typeof target.requestFullscreen === 'function') {
-      try {
-        await target.requestFullscreen();
-        return;
-      } catch {
-        // Fall through to native mobile fullscreen
-      }
-    }
-    if (typeof videoEl?.webkitEnterFullscreen === 'function') {
-      try {
-        videoEl.webkitEnterFullscreen();
-      } catch {
-        // Ignore iOS Safari fullscreen restrictions
-      }
-    }
-  }, [fullscreenTargetRef, videoRef]);
+    await requestFullscreenWithFallback(false);
+  }, [isExpandedFullscreen, requestFullscreenWithFallback]);
 
   const enterPiP = useCallback(async () => {
     const el = videoRef.current as WebKitVideoElement | null;
@@ -1011,8 +1183,21 @@ export function CinemaVideoPlayer({
         }
       }
     };
+    const onEscapeExpanded = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && isExpandedFullscreen) {
+        e.stopPropagation();
+        lastExplicitExitFsAtRef.current = Date.now();
+        shouldRestoreFullscreenOnReturnRef.current = false;
+        pendingNativeFsUpgradeRef.current = false;
+        setIsExpandedFullscreen(false);
+      }
+    };
     window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
+    window.addEventListener('keydown', onEscapeExpanded, true);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keydown', onEscapeExpanded, true);
+    };
   }, [
     togglePlay,
     seekBy,
@@ -1029,6 +1214,7 @@ export function CinemaVideoPlayer({
     flashCenterFeedback,
     wakeControls,
     isLocked,
+    isExpandedFullscreen,
   ]);
 
   // --- Stage pointer gesture handling (double-tap left/right seek, center play/toggle HUD, hold 2x boost) ---
@@ -1327,6 +1513,9 @@ export function CinemaVideoPlayer({
       data-playing={isPlaying ? 'true' : 'false'}
       data-fit-mode={fitMode}
       data-locked={isLocked ? 'true' : 'false'}
+      data-fullscreen={effectiveFullscreen ? 'true' : 'false'}
+      data-expanded-fullscreen={isExpandedFullscreen ? 'true' : 'false'}
+      onPointerDownCapture={promoteExpandedFullscreenToNative}
       onMouseLeave={() => {
         setHoverScrub(null);
         thumbnailExtractorRef.current?.cancelPending();
@@ -1334,9 +1523,11 @@ export function CinemaVideoPlayer({
           setControlsVisible(false);
         }
       }}
-      className={`group/player relative flex h-full w-full select-none items-center justify-center overflow-hidden bg-black ${
-        !showOverlay && isPlaying && !isLocked ? 'cursor-none' : 'cursor-default'
-      }`}
+      className={`group/player flex select-none items-center justify-center overflow-hidden bg-black ${
+        isExpandedFullscreen && !isFullscreen
+          ? 'fixed inset-0 z-[120] h-[100dvh] w-[100dvw]'
+          : 'relative h-full w-full'
+      } ${!showOverlay && isPlaying && !isLocked ? 'cursor-none' : 'cursor-default'}`}
     >
       {/* Hidden subtitle file input (.srt / .vtt) */}
       <input
@@ -1470,7 +1661,7 @@ export function CinemaVideoPlayer({
         }`}
       >
         <div className="flex min-w-0 items-center gap-2.5">
-          {isFullscreen && showOverlay && (
+          {effectiveFullscreen && showOverlay && (
             <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-white drop-shadow-xs sm:text-base">
                 {title}
@@ -2247,12 +2438,12 @@ export function CinemaVideoPlayer({
             <button
               type="button"
               onClick={() => void toggleFullscreen()}
-              aria-label={isFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
+              aria-label={effectiveFullscreen ? 'Выйти из полноэкранного режима' : 'На весь экран'}
               data-testid="cinema-fullscreen-btn"
-              title={isFullscreen ? 'Выйти из полного экрана (F)' : 'На весь экран (F)'}
+              title={effectiveFullscreen ? 'Выйти из полного экрана (F)' : 'На весь экран (F)'}
               className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-200 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-blue-400"
             >
-              {isFullscreen ? (
+              {effectiveFullscreen ? (
                 <Minimize className="h-4 w-4" aria-hidden="true" />
               ) : (
                 <Maximize className="h-4 w-4" aria-hidden="true" />

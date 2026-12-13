@@ -1,4 +1,5 @@
 import { Link2, Moon, Sun } from 'lucide-react';
+import { PWAInstallButton } from './PWAInstallButton';
 
 export type ActiveTab = 'search' | 'library' | 'downloads' | 'tokens';
 
@@ -85,8 +86,9 @@ export function TopBar({
           })}
         </nav>
 
-        {/* Zone 3: Theme toggle + Primary action */}
+        {/* Zone 3: PWA install + Theme toggle + Primary action */}
         <div className="flex shrink-0 items-center gap-2">
+          <PWAInstallButton />
           <button
             type="button"
             onClick={onToggleTheme}

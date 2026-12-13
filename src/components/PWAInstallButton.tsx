@@ -48,7 +48,7 @@ export function PWAInstallButton() {
               <div className="flex items-start justify-between gap-3">
                 <div className="flex items-center gap-3">
                   <img
-                    src="/pwa-192x192.png"
+                    src="/icons/kadr-192.png"
                     alt="Иконка Кадр"
                     className="h-11 w-11 shrink-0 rounded-xl shadow-xs"
                   />

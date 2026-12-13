@@ -30,7 +30,14 @@ export default defineConfig(({mode}) => {
         workbox: {
           maximumFileSizeToCacheInBytes: 5 * 1024 * 1024,
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
-          globIgnores: ['**/kadr-project.zip', 'assets/aistudio/**'],
+          globIgnores: [
+            '**/kadr-project.zip',
+            'assets/aistudio/**',
+            // These aliases serve browsers that retained an older install manifest.
+            'pwa-192x192.png',
+            'pwa-512x512.png',
+            'pwa-maskable-512x512.png',
+          ],
           navigateFallbackDenylist: [/^\/api\//],
           runtimeCaching: [
             {

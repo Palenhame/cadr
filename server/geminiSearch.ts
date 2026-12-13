@@ -532,6 +532,7 @@ export async function searchVideosWithAI(
     const fastPayload = await searchVideosWithGigaChatFast(cleanQuery, input.scope, {
       depth,
       excludeUrls,
+      selectedTitle: input.selectedTitle,
       onProgress: emit,
     });
 
@@ -563,7 +564,7 @@ export async function searchVideosWithAI(
   if (useGigaChat) {
     const isExactPick = Boolean(input.selectedTitle?.title?.trim());
     const cacheQueryBasis = isExactPick
-      ? `${cleanQuery}|exact:${input.selectedTitle!.title.trim()}|${input.selectedTitle!.contentType || ''}`
+      ? `${cleanQuery}|exact:${input.selectedTitle!.title.trim()}|${input.selectedTitle!.contentType || ''}|${input.selectedTitle!.year || ''}|${input.selectedTitle!.originalTitle || ''}`
       : cleanQuery;
     const gigaCacheKey = buildSearchCacheKey(cacheQueryBasis, input.scope, 'gigachat');
     if (!skipCache) {
@@ -574,6 +575,12 @@ export async function searchVideosWithAI(
         (!cached?.titleSuggestions || cached.titleSuggestions.length === 0);
       const hasUnexpectedSuggestionsOnExactPick = Boolean(
         isExactPick && cached?.titleSuggestions && cached.titleSuggestions.length > 0,
+      );
+      const hasSelectedTypeMismatchCache = Boolean(
+        isExactPick &&
+          input.selectedTitle?.contentType &&
+          cached?.deepAnalysis?.contentType &&
+          cached.deepAnalysis.contentType !== input.selectedTitle.contentType,
       );
       const hasBrokenCachedItems = cached?.results.some((r) => !isPlayableInApp(r)) ?? false;
       const hasHijackedCachedTitle = Boolean(
@@ -614,6 +621,7 @@ export async function searchVideosWithAI(
         cached.deepAnalysis &&
         !isStaleDiscoveryCache &&
         !hasUnexpectedSuggestionsOnExactPick &&
+        !hasSelectedTypeMismatchCache &&
         !hasBrokenCachedItems &&
         !hasHijackedCachedTitle &&
         !isLegacyLiteCache &&

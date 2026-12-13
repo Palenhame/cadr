@@ -6,6 +6,7 @@ import {
   normalizeDiscoveryTitleKey,
   parseDiscoveryModelOutput,
   shouldTriggerDiscoveryMode,
+  stripDuplicateQuestionFromMessage,
 } from './discoveryChat';
 import type { DiscoveryTitleCard } from './types';
 
@@ -91,7 +92,7 @@ test('parseDiscoveryModelOutput strips fences, assigns caveats, and guarantees d
   const raw = [
     '```json',
     JSON.stringify({
-      assistantMessage: 'Вот сильные варианты под ваш запрос.',
+      assistantMessage: 'Вот сильные варианты под ваш запрос. Хотите помрачнее?',
       question: 'Хотите что-то более мрачное или лёгкое?',
       options: [
         { label: 'Помрачнее', answer: 'Хочу более мрачную атмосферу' },
@@ -113,6 +114,7 @@ test('parseDiscoveryModelOutput strips fences, assigns caveats, and guarantees d
   ].join('\n');
 
   const parsed = parseDiscoveryModelOutput(raw, 'movie');
+  assert.equal(parsed.assistantMessage, 'Вот сильные варианты под ваш запрос.');
   assert.equal(parsed.topPicks.length, 2);
   assert.equal(parsed.secondaryPicks.length, 2);
   assert.deepEqual(
@@ -122,4 +124,18 @@ test('parseDiscoveryModelOutput strips fences, assigns caveats, and guarantees d
   assert.equal(parsed.secondaryPicks[0].caveat?.includes('Запасной'), true);
   assert.equal(parsed.secondaryPicks[1].caveat, 'Более камерный темп');
   assert.equal(parsed.options.length, 2);
+});
+
+test('stripDuplicateQuestionFromMessage keeps single sentences intact and strips redundant trailing questions', () => {
+  assert.equal(
+    stripDuplicateQuestionFromMessage(
+      'Собрал сильные детективы без клише. Что ближе по темпу?',
+      'Какой темп вам ближе?',
+    ),
+    'Собрал сильные детективы без клише.',
+  );
+  assert.equal(
+    stripDuplicateQuestionFromMessage('Что именно вам ближе?', 'Какой темп?'),
+    'Что именно вам ближе?',
+  );
 });

@@ -49,7 +49,12 @@ import {
   formatResolutionHeight,
   heightToVideoQualityPreset,
 } from '../shared/streamQuality';
-import { buildFastStartHlsConfig, pickFastStartLevel } from '../shared/hlsFastStart';
+import {
+  buildFastStartHlsConfig,
+  estimateInitialBandwidthBps,
+  pickFastStartLevel,
+  type NetworkConnectionLike,
+} from '../shared/hlsFastStart';
 import {
   apiFetchEpisodes,
   apiPrefetchPreview,
@@ -108,6 +113,9 @@ export function VideoPreviewModal({
     durationSeconds: 0,
   });
   const persistLatestRef = useRef<(opts?: { beacon?: boolean; force?: boolean }) => void>(() => {});
+  const isTearingDownRef = useRef<boolean>(false);
+  const mediaRetryCountRef = useRef<number>(0);
+  const failedQualityIdsRef = useRef<Set<string>>(new Set());
 
   const [preview, setPreview] = useState<PreviewInfo | null>(null);
   const [selectedQualityId, setSelectedQualityId] = useState<string | undefined>(undefined);
@@ -370,6 +378,7 @@ export function VideoPreviewModal({
   useEffect(() => {
     if (!video) return;
     hasAppliedResumeRef.current = false;
+    failedQualityIdsRef.current.clear();
     initialResumeTargetRef.current = resumeTargetSeconds;
     setShowNextPrompt(false);
     setResumedFromSec(resumeTargetSeconds >= 5 ? resumeTargetSeconds : 0);
@@ -456,15 +465,12 @@ export function VideoPreviewModal({
           if (info.durationSeconds) {
             setDurationSec(info.durationSeconds);
           }
+          setIsLoading(false);
         }
       })
       .catch((err) => {
         if (!controller.signal.aborted) {
           setError(formatUiError(err));
-        }
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) {
           setIsLoading(false);
         }
       });
@@ -494,16 +500,23 @@ export function VideoPreviewModal({
   // Apply playback speed whenever it changes
   useEffect(() => {
     if (videoRef.current) {
-      videoRef.current.playbackRate = playbackSpeed;
+      try {
+        videoRef.current.playbackRate = playbackSpeed;
+      } catch {
+        // Ignore unsupported playbackRate on unready media
+      }
     }
   }, [playbackSpeed, preview, selectedQualityId]);
 
   // Attach MP4 or HLS.js stream to <video> when using direct stream mode
   useEffect(() => {
+    if (isLoading || error) return;
     const el = videoRef.current;
     if (!el || !preview || !activeMediaUrl || preview.kind === 'embed' || useEmbedFallback) return;
 
     let isCancelled = false;
+    isTearingDownRef.current = false;
+    mediaRetryCountRef.current = 0;
 
     const destroyHlsSafely = () => {
       const existing = hlsRef.current;
@@ -586,10 +599,15 @@ export function VideoPreviewModal({
       void el.play().catch(() => {});
     };
 
+    let recoveryTimer: number | null = null;
+
     if (activeMediaKind === 'hls') {
       if (Hls.isSupported()) {
         try {
-          const hlsConfig = buildFastStartHlsConfig(initialResumeStart);
+          const navConn = (navigator as Navigator & { connection?: NetworkConnectionLike })
+            .connection;
+          const estimatedBps = estimateInitialBandwidthBps(navConn);
+          const hlsConfig = buildFastStartHlsConfig(initialResumeStart, estimatedBps);
           const hls = new Hls(hlsConfig);
           hlsRef.current = hls;
           hls.loadSource(activeMediaUrl);
@@ -598,40 +616,96 @@ export function VideoPreviewModal({
             if (isCancelled || hlsRef.current !== hls) return;
             try {
               if (data.levels && data.levels.length > 1) {
-                const plan = pickFastStartLevel(data.levels);
+                const plan = pickFastStartLevel(data.levels, estimatedBps);
                 hls.startLevel = plan.initialLevel;
-                hls.nextLevel = plan.targetMaxLevel;
+                hls.currentLevel = -1;
+                hls.nextLevel = -1;
+                const startLvl = data.levels[plan.initialLevel];
+                if (startLvl?.width && startLvl?.height) {
+                  setActualResolution({ width: startLvl.width, height: startLvl.height });
+                }
               }
             } catch {
               // Non-fatal level selection fallback
             }
+            try {
+              hls.startLoad(hlsConfig.startPosition);
+            } catch {
+              hls.startLoad();
+            }
             seekAndPlay(hlsConfig.startPosition > 0);
+          });
+          hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
+            if (isCancelled || hlsRef.current !== hls) return;
+            const lvl = hls.levels?.[data.level];
+            if (lvl?.width && lvl?.height) {
+              setActualResolution({ width: lvl.width, height: lvl.height });
+            }
           });
           let networkRecoveryAttempts = 0;
           let mediaRecoveryAttempts = 0;
+          hls.on(Hls.Events.FRAG_LOADED, () => {
+            networkRecoveryAttempts = 0;
+            mediaRecoveryAttempts = 0;
+          });
           hls.on(Hls.Events.ERROR, (_event, data) => {
             if (isCancelled || hlsRef.current !== hls || !data.fatal) return;
-            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 2) {
+            const resumeAt =
+              Number.isFinite(el.currentTime) && el.currentTime > 0 ? el.currentTime : -1;
+
+            if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRecoveryAttempts < 4) {
               networkRecoveryAttempts += 1;
-              try {
-                hls.startLoad();
-                return;
-              } catch {
-                // Fall through to destroy
-              }
+              const backoffMs = Math.min(2000, 350 * networkRecoveryAttempts);
+              if (recoveryTimer !== null) window.clearTimeout(recoveryTimer);
+              recoveryTimer = window.setTimeout(() => {
+                if (isCancelled || hlsRef.current !== hls) return;
+                try {
+                  hls.startLoad(resumeAt);
+                } catch {
+                  // Ignore retry error
+                }
+              }, backoffMs);
+              return;
             }
-            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 2) {
+            if (data.type === Hls.ErrorTypes.MEDIA_ERROR && mediaRecoveryAttempts < 3) {
               mediaRecoveryAttempts += 1;
               try {
                 if (mediaRecoveryAttempts === 2) {
                   hls.swapAudioCodec();
                 }
                 hls.recoverMediaError();
+                if (resumeAt > 0 && Number.isFinite(el.duration) && resumeAt + 0.35 < el.duration) {
+                  el.currentTime = resumeAt + 0.25;
+                }
                 return;
               } catch {
-                // Fall through to destroy
+                // Fall through to graceful quality step-down / fallback
               }
             }
+
+            // Before giving up on a fatal HLS error (e.g., locked 2160p on a slow seek),
+            // gracefully switch to another available quality at the exact current timestamp.
+            if (preview?.qualities && preview.qualities.length > 1) {
+              const failedId = activeQualityOption?.id || selectedQualityId;
+              if (failedId) {
+                failedQualityIdsRef.current.add(failedId);
+              }
+              const nextQuality = preview.qualities.find(
+                (q) => q.id !== failedId && !failedQualityIdsRef.current.has(q.id),
+              );
+              if (nextQuality) {
+                pendingQualitySwitchRef.current = {
+                  time: resumeAt > 0 ? resumeAt : currentTimeSec,
+                  wasPlaying: true,
+                };
+                destroyHlsSafely();
+                setIsVideoBuffering(true);
+                setError(null);
+                setSelectedQualityId(nextQuality.id);
+                return;
+              }
+            }
+
             destroyHlsSafely();
             triggerFallbackOrError('Не удалось воспроизвести HLS-поток');
           });
@@ -652,19 +726,25 @@ export function VideoPreviewModal({
 
     return () => {
       isCancelled = true;
+      isTearingDownRef.current = true;
+      if (recoveryTimer !== null) {
+        window.clearTimeout(recoveryTimer);
+        recoveryTimer = null;
+      }
       destroyHlsSafely();
       setIsVideoBuffering(false);
       try {
         el.pause();
         if (activeMediaKind !== 'hls') {
           el.removeAttribute('src');
+          el.load();
         }
       } catch {
         // Ignore media teardown errors
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, activeMediaUrl, activeMediaKind, useEmbedFallback]);
+  }, [preview, activeMediaUrl, activeMediaKind, useEmbedFallback, isLoading, error, retryNonce]);
 
   const handleCloseWithSave = useCallback(() => {
     persistLatestRef.current({ force: true, beacon: false });
@@ -814,7 +894,11 @@ export function VideoPreviewModal({
       0,
       max > 0 ? Math.min(max - 1, el.currentTime + seconds) : el.currentTime + seconds,
     );
-    el.currentTime = next;
+    try {
+      el.currentTime = next;
+    } catch {
+      // Ignore seek before metadata
+    }
     setCurrentTimeSec(Math.floor(next));
     persistProgress(next, max || durationSec, { force: true });
   };
@@ -1084,10 +1168,26 @@ export function VideoPreviewModal({
               >
                 <CinemaVideoPlayer
                   videoRef={videoRef}
+                  previewMediaUrl={activeMediaUrl}
+                  previewMediaKind={activeMediaKind}
                   poster={preview?.thumbnail || video.thumbnail || undefined}
                   title={video.title}
                   subtitle={`${platformLabel(effectivePlatform)}${realQualityLabel ? ` · ${realQualityLabel}` : ''}`}
+                  mediaArtist={
+                    context?.seriesTitle ||
+                    loadedSeriesTitle ||
+                    preview?.channel ||
+                    video.channel ||
+                    platformLabel(effectivePlatform)
+                  }
                   durationHint={durationSec || video.durationSeconds || 0}
+                  skipSegments={preview?.skipSegments}
+                  isEpisodic={Boolean(
+                    seriesUrl ||
+                      episodes.length > 1 ||
+                      effectiveEpisodeNumber ||
+                      /серия\s*\d+/i.test(video.title),
+                  )}
                   playbackSpeed={playbackSpeed}
                   onPlaybackSpeedChange={setPlaybackSpeed}
                   qualities={preview?.qualities}
@@ -1234,7 +1334,55 @@ export function VideoPreviewModal({
                     persistProgress(newSeconds, dur || durationSec, { force: true, allowReset: newSeconds < 5 });
                   }}
                   onVideoError={(el) => {
-                    if (!el.getAttribute('src') && !hlsRef.current) return;
+                    // Ignore spurious errors emitted during intentional teardown / source switch
+                    if (isTearingDownRef.current || (!el.getAttribute('src') && !hlsRef.current)) {
+                      return;
+                    }
+                    // When hls.js is active, let its own fatal error recovery handle network/media glitches
+                    if (hlsRef.current && activeMediaKind === 'hls') {
+                      return;
+                    }
+                    // Transient MP4 chunk/network glitch: retry once cleanly from the current timestamp
+                    if (activeMediaKind === 'mp4' && activeMediaUrl && mediaRetryCountRef.current < 1) {
+                      mediaRetryCountRef.current += 1;
+                      const resumeAt = Number.isFinite(el.currentTime) ? el.currentTime : currentTimeSec;
+                      pendingQualitySwitchRef.current = {
+                        time: resumeAt,
+                        wasPlaying: !el.paused || resumeAt === 0,
+                      };
+                      setIsVideoBuffering(true);
+                      try {
+                        const bustSep = activeMediaUrl.includes('?') ? '&' : '?';
+                        el.src = `${activeMediaUrl}${bustSep}_r=${mediaRetryCountRef.current}`;
+                        el.load();
+                        void el.play().catch(() => {});
+                        return;
+                      } catch {
+                        // Fall through to fallback
+                      }
+                    }
+                    // If another quality variant exists (e.g. 480p when 720p is missing on CDN), switch automatically
+                    if (preview?.qualities && preview.qualities.length > 1) {
+                      const failedId = activeQualityOption?.id || selectedQualityId;
+                      if (failedId) {
+                        failedQualityIdsRef.current.add(failedId);
+                      }
+                      const nextQuality = preview.qualities.find(
+                        (q) => q.id !== failedId && !failedQualityIdsRef.current.has(q.id),
+                      );
+                      if (nextQuality) {
+                        mediaRetryCountRef.current = 0;
+                        const resumeAt = Number.isFinite(el.currentTime) ? el.currentTime : currentTimeSec;
+                        pendingQualitySwitchRef.current = {
+                          time: resumeAt,
+                          wasPlaying: !el.paused || resumeAt === 0,
+                        };
+                        setIsVideoBuffering(true);
+                        setError(null);
+                        setSelectedQualityId(nextQuality.id);
+                        return;
+                      }
+                    }
                     setIsVideoBuffering(false);
                     if (preview) {
                       if (preview.fallbackEmbedUrl && isSafeHttpUrl(preview.fallbackEmbedUrl)) {
@@ -1522,11 +1670,20 @@ export function VideoPreviewModal({
                       title={realQualityTooltip || 'Выбрать качество воспроизведения'}
                       className="rounded-md border border-zinc-800 bg-zinc-900 px-2 py-1.5 font-mono text-xs font-semibold text-zinc-100 tabular-nums focus:border-[#2563EB] focus:outline-none"
                     >
-                      {preview.qualities.map((opt, idx) => (
-                        <option key={opt.id} value={opt.id}>
-                          {idx === 0 ? `${opt.label} (макс.)` : opt.label}
-                        </option>
-                      ))}
+                      {preview.qualities.map((opt, idx) => {
+                        const firstFixedIdx = preview.qualities!.findIndex((q) => q.id !== 'auto');
+                        const displayLabel =
+                          opt.id === 'auto'
+                            ? opt.label
+                            : idx === firstFixedIdx
+                              ? `${opt.label} (макс.)`
+                              : opt.label;
+                        return (
+                          <option key={opt.id} value={opt.id}>
+                            {displayLabel}
+                          </option>
+                        );
+                      })}
                     </select>
                   </>
                 ) : realQualityLabel ? (

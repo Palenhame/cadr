@@ -688,6 +688,11 @@ export default function App() {
             originalTitle: matchedSuggestion.originalTitle,
             contentType: matchedSuggestion.contentType,
             year: matchedSuggestion.year,
+            country: matchedSuggestion.country,
+            episodesInfo: matchedSuggestion.episodesInfo,
+            description: matchedSuggestion.description,
+            matchReason: matchedSuggestion.matchReason,
+            searchQuery: matchedSuggestion.searchQuery,
           }
         : undefined;
 
@@ -730,10 +735,33 @@ export default function App() {
         suggestion.contentType === 'series' &&
         (/(?:китай|корея|япония|таиланд|тайвань)/i.test(suggestion.country || '') ||
           /дорам/i.test(`${suggestion.description} ${suggestion.matchReason ?? ''} ${suggestion.searchQuery ?? ''}`));
+      const wordCount = targetQuery.split(/\s+/).filter(Boolean).length;
+      const singleYear = suggestion.year?.match(/\b((?:19|20)\d{2})\b/)?.[1];
       if (isAsianDorama && !/(?:дорам|сериал)/i.test(targetQuery)) {
         targetQuery = `${targetQuery} дорама`;
       } else if (suggestion.contentType === 'anime' && !/(?:аниме|дунхуа)/i.test(targetQuery)) {
         targetQuery = `${targetQuery} аниме`;
+      } else if (
+        suggestion.contentType === 'cartoon' &&
+        !/(?:мультфильм|мультсериал|мультик)/i.test(targetQuery)
+      ) {
+        const isCartoonSeries =
+          /(?:сери[йяи]|сезон)/i.test(suggestion.episodesInfo || '') &&
+          !/полнометраж/i.test(suggestion.episodesInfo || '');
+        const formatWord = isCartoonSeries ? 'мультсериал' : 'мультфильм';
+        targetQuery =
+          wordCount <= 2 && singleYear && !targetQuery.includes(singleYear)
+            ? `${targetQuery} ${formatWord} ${singleYear}`
+            : `${targetQuery} ${formatWord}`;
+      } else if (
+        suggestion.contentType === 'movie' &&
+        wordCount === 1 &&
+        !/(?:фильм|кино)/i.test(targetQuery)
+      ) {
+        targetQuery =
+          singleYear && !targetQuery.includes(singleYear)
+            ? `${targetQuery} фильм ${singleYear}`
+            : `${targetQuery} фильм`;
       }
       const picked: SelectedTitlePick = {
         title: suggestion.title.trim(),
@@ -741,6 +769,10 @@ export default function App() {
         contentType: suggestion.contentType,
         year: suggestion.year?.trim() || undefined,
         country: suggestion.country?.trim() || undefined,
+        episodesInfo: suggestion.episodesInfo?.trim() || undefined,
+        description: suggestion.description?.trim() || undefined,
+        matchReason: suggestion.matchReason?.trim() || undefined,
+        searchQuery: suggestion.searchQuery?.trim() || undefined,
       };
       setQuery(targetQuery);
       void handleSearch({

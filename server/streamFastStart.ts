@@ -11,17 +11,17 @@ export interface AdaptiveRangeResult {
   invalid: boolean;
 }
 
-// Small initial probe chunk lets browsers read MP4 `ftyp`/`moov` atoms (or discover `moov` is at EOF)
-// in a fraction of a second instead of stalling on a 2 MiB upfront fetch.
-export const REMOTE_INITIAL_PROBE_BYTES = 256 * 1024; // 256 KiB
-export const REMOTE_STREAM_CHUNK_BYTES = 1536 * 1024; // 1.5 MiB
+// Compact initial probe lets browsers parse MP4 `ftyp`/`moov` quickly, while larger 4 MiB steady chunks
+// (well within Cloud Run's 32 MiB response cap) slash HTTP Range round-trips on high-bitrate 1080p/4K streams.
+export const REMOTE_INITIAL_PROBE_BYTES = 512 * 1024; // 512 KiB
+export const REMOTE_STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
 export const LOCAL_INITIAL_PROBE_BYTES = 512 * 1024; // 512 KiB
-export const LOCAL_STREAM_CHUNK_BYTES = 2 * 1024 * 1024; // 2 MiB
+export const LOCAL_STREAM_CHUNK_BYTES = 4 * 1024 * 1024; // 4 MiB
 
 /**
  * Computes a fast-start HTTP Range window for streaming large MP4 files through proxies.
- * Open-ended `bytes=0-` probes receive a compact initial chunk (256 KiB remote / 512 KiB local)
- * so `<video>` parses metadata and seeks to EOF `moov` atoms immediately without waiting on megabytes.
+ * Open-ended `bytes=0-` probes receive a compact initial chunk (512 KiB) so `<video>` parses metadata
+ * and seeks immediately, while subsequent requests get 4 MiB steady chunks to eliminate Range stalls.
  */
 export function computeAdaptiveRangeWindow(input: AdaptiveRangeInput): AdaptiveRangeResult {
   const { rangeHeader, fileSize, mode } = input;
@@ -96,6 +96,122 @@ export function computeAdaptiveRangeWindow(input: AdaptiveRangeInput): AdaptiveR
   };
 }
 
+/**
+ * Extracts total entity length in bytes from an HTTP `Content-Range` header (e.g. `bytes 0-524287/3800000000`).
+ */
+export function parseContentRangeTotalBytes(contentRange?: string | null): number | undefined {
+  if (!contentRange) return undefined;
+  const match = contentRange.match(/bytes\s+\d+-\d+\/(\d+)/i);
+  if (!match?.[1]) return undefined;
+  const total = Number(match[1]);
+  return Number.isFinite(total) && total > 0 ? total : undefined;
+}
+
+/**
+ * Computes the next sequential MP4 Range window to read-ahead into RAM immediately after serving `[servedStart, servedEnd]`.
+ */
+export function computeNextSequentialRange(
+  servedStart: number,
+  servedEnd: number,
+  totalFileSize?: number,
+  chunkBytes = REMOTE_STREAM_CHUNK_BYTES,
+): { start: number; end: number } | null {
+  if (!Number.isFinite(servedStart) || !Number.isFinite(servedEnd) || servedEnd < servedStart) {
+    return null;
+  }
+  const nextStart = servedEnd + 1;
+  if (typeof totalFileSize === 'number' && Number.isFinite(totalFileSize) && totalFileSize > 0) {
+    if (nextStart >= totalFileSize) return null;
+    const nextEnd = Math.min(nextStart + chunkBytes - 1, totalFileSize - 1);
+    return { start: nextStart, end: nextEnd };
+  }
+  return { start: nextStart, end: nextStart + chunkBytes - 1 };
+}
+
+export interface Mp4HeadInspection {
+  moovStart?: number;
+  moovEnd?: number;
+  moovAtEof: boolean;
+  suggestedWarmRanges: Array<{ start: number; end: number }>;
+}
+
+/**
+ * Inspects top-level ISO BMFF (MP4) boxes at the start of a file to predict the exact byte range(s)
+ * `<video>` will immediately request next:
+ * - If `moov` starts near offset 0 and extends past the initial probe, suggests warming the continuation chunk.
+ * - If `mdat` precedes `moov` (non-faststart MP4) and total size is known, suggests warming the EOF tail.
+ */
+export function inspectMp4HeadBoxes(
+  buffer: Buffer,
+  totalFileSize?: number,
+  steadyChunkBytes = REMOTE_STREAM_CHUNK_BYTES,
+): Mp4HeadInspection {
+  let offset = 0;
+  let moovStart: number | undefined;
+  let moovEnd: number | undefined;
+  let sawMdatBeforeMoov = false;
+
+  while (offset + 8 <= buffer.byteLength) {
+    const rawSize = buffer.readUInt32BE(offset);
+    const boxType = buffer.subarray(offset + 4, offset + 8).toString('ascii');
+    if (!/^[\x20-\x7e]{4}$/.test(boxType)) break;
+
+    let boxSize = rawSize;
+    if (rawSize === 1) {
+      if (offset + 16 > buffer.byteLength) break;
+      const hi = buffer.readUInt32BE(offset + 8);
+      const lo = buffer.readUInt32BE(offset + 12);
+      boxSize = hi * 2 ** 32 + lo;
+    } else if (rawSize === 0) {
+      boxSize =
+        typeof totalFileSize === 'number' && totalFileSize > offset
+          ? totalFileSize - offset
+          : buffer.byteLength - offset;
+    }
+
+    if (!Number.isFinite(boxSize) || boxSize < 8) break;
+
+    if (boxType === 'moov') {
+      moovStart = offset;
+      moovEnd = offset + boxSize - 1;
+      break;
+    }
+    if (boxType === 'mdat') {
+      sawMdatBeforeMoov = true;
+      break;
+    }
+
+    offset += boxSize;
+    if (offset >= buffer.byteLength) break;
+  }
+
+  const suggestedWarmRanges: Array<{ start: number; end: number }> = [];
+  const hasKnownTotal =
+    typeof totalFileSize === 'number' && Number.isFinite(totalFileSize) && totalFileSize > 0;
+
+  if (typeof moovEnd === 'number' && moovEnd >= buffer.byteLength) {
+    const nextStart = buffer.byteLength;
+    const rawNextEnd = nextStart + steadyChunkBytes - 1;
+    const nextEnd = hasKnownTotal ? Math.min(rawNextEnd, totalFileSize - 1) : rawNextEnd;
+    if (nextEnd >= nextStart) {
+      suggestedWarmRanges.push({ start: nextStart, end: nextEnd });
+    }
+  } else if (sawMdatBeforeMoov && hasKnownTotal && totalFileSize > buffer.byteLength) {
+    const tailBytes = Math.min(1024 * 1024, totalFileSize - buffer.byteLength);
+    const tailStart = totalFileSize - tailBytes;
+    if (tailStart >= buffer.byteLength) {
+      suggestedWarmRanges.push({ start: tailStart, end: totalFileSize - 1 });
+    }
+  }
+
+  return {
+    moovStart,
+    moovEnd,
+    moovAtEof: sawMdatBeforeMoov,
+    suggestedWarmRanges,
+  };
+}
+
 export interface HlsWarmupTargets {
   kind: 'master' | 'media';
   variantPlaylistUrls: string[];
@@ -110,6 +226,42 @@ function resolveRelativeUrl(rawRef: string, baseUrl: string): string | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * Parses an HLS media playlist and maps each segment URL to its next `lookahead` segment URLs
+ * so the server proxy can prefetch upcoming segments into RAM while the current segment plays.
+ */
+export function extractHlsNextSegmentMap(
+  manifestText: string,
+  baseUrl: string,
+  lookahead = 2,
+): Map<string, string[]> {
+  const map = new Map<string, string[]>();
+  const lines = manifestText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  if (lines.some((l) => l.startsWith('#EXT-X-STREAM-INF'))) {
+    return map;
+  }
+
+  const segments: string[] = [];
+  for (const line of lines) {
+    if (line.startsWith('#')) continue;
+    const resolved = resolveRelativeUrl(line, baseUrl);
+    if (resolved) segments.push(resolved);
+  }
+
+  const count = Math.max(1, Math.min(4, Math.floor(lookahead)));
+  for (let i = 0; i < segments.length; i += 1) {
+    const upcoming = segments.slice(i + 1, i + 1 + count);
+    if (upcoming.length > 0) {
+      map.set(segments[i], upcoming);
+    }
+  }
+  return map;
 }
 
 /**

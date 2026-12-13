@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { buildPlatformEmbedUrl, rewriteHlsManifest } from './preview.ts';
-import { formatRutubeDetailMessage } from './videoDownloader.ts';
+import {
+  formatRutubeDetailMessage,
+  resolvePlayableAnimeVostVariants,
+} from './videoDownloader.ts';
 
 test('rewriteHlsManifest rewrites relative segments, absolute playlists, and URI attributes through token proxy', () => {
   const manifest = [
@@ -91,4 +94,23 @@ test('buildPlatformEmbedUrl generates valid embed URLs across Rutube, VK, YouTub
     buildPlatformEmbedUrl('https://archive.org/details/sherlock_1984'),
     'https://archive.org/embed/sherlock_1984',
   );
+});
+
+test('resolvePlayableAnimeVostVariants drops dead 404 720p variants and attaches std fallback when 720p is reachable', async () => {
+  const variants = [
+    { id: '720p', label: '720p', height: 720, kind: 'mp4' as const, streamUrl: 'http://video.animetop.info/720/652476361.mp4' },
+    { id: '480p', label: '480p', height: 480, kind: 'mp4' as const, streamUrl: 'http://video.animetop.info/652476361.mp4' },
+  ];
+
+  // Dead 720p (404) -> pruned cleanly, leaving honest 480p max
+  const whenHdDead = await resolvePlayableAnimeVostVariants(variants, async () => false);
+  assert.equal(whenHdDead.length, 1);
+  assert.equal(whenHdDead[0].id, '480p');
+  assert.equal(whenHdDead[0].streamUrl, 'http://video.animetop.info/652476361.mp4');
+
+  // Reachable 720p -> kept AND gets 480p attached as fallbackStreamUrls
+  const whenHdAlive = await resolvePlayableAnimeVostVariants(variants, async () => true);
+  assert.equal(whenHdAlive.length, 2);
+  assert.equal(whenHdAlive[0].id, '720p');
+  assert.deepEqual(whenHdAlive[0].fallbackStreamUrls, ['http://video.animetop.info/652476361.mp4']);
 });

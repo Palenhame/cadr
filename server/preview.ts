@@ -22,12 +22,16 @@ import {
 import { assertSafeExternalUrl, safeFetch } from './security.ts';
 import { fetchAndSmartParsePage } from './smartWebParser.ts';
 import {
+  extractHlsNextSegmentMap,
   extractHlsWarmupTargets,
+  inspectMp4HeadBoxes,
+  parseContentRangeTotalBytes,
   REMOTE_INITIAL_PROBE_BYTES,
   WarmMediaCache,
   type WarmCacheEntry,
 } from './streamFastStart.ts';
 import { extractStreamForUrl, type ExtractedStream } from './videoDownloader.ts';
+import { fetchVerifiedAnimeSkipSegments } from './skipTimes.ts';
 
 export interface PreviewSessionVariant {
   id: string;
@@ -47,6 +51,7 @@ export interface PreviewSession {
   variants?: Record<string, PreviewSessionVariant>;
   prefetchedManifestText?: string;
   prefetchedManifestUrl?: string;
+  hlsNextSegments?: Map<string, string[]>;
   createdAt: number;
 }
 
@@ -55,14 +60,15 @@ const MAX_PREVIEW_SESSIONS = 150;
 const RESOLVED_CACHE_TTL_MS = 4 * 60 * 1000;
 const MAX_RESOLVED_CACHE_ENTRIES = 80;
 const MAX_CONCURRENT_PREFETCHES = 2;
+const MAX_READAHEAD_ENTRY_BYTES = 10 * 1024 * 1024;
 
 const sessions = new Map<string, PreviewSession>();
 const resolvedPreviewCache = new Map<string, { info: PreviewInfo; cachedAt: number }>();
 const inFlightResolutions = new Map<string, Promise<PreviewInfo>>();
 const warmMediaCache = new WarmMediaCache({
-  maxTotalBytes: 28 * 1024 * 1024,
-  maxEntryBytes: 4 * 1024 * 1024,
-  ttlMs: 90_000,
+  maxTotalBytes: 96 * 1024 * 1024,
+  maxEntryBytes: MAX_READAHEAD_ENTRY_BYTES,
+  ttlMs: 120_000,
 });
 let activeBackgroundPrefetches = 0;
 
@@ -75,7 +81,16 @@ export function buildWarmUrlKey(token: string, targetUrl: string): string {
 }
 
 export function buildMp4HeadCacheKey(token: string, streamUrl: string): string {
-  return `${token}:mp4head:${streamUrl}`;
+  return `${token}:mp4:${streamUrl}:0-${REMOTE_INITIAL_PROBE_BYTES - 1}`;
+}
+
+export function buildMp4RangeCacheKey(
+  token: string,
+  streamUrl: string,
+  start: number,
+  end: number,
+): string {
+  return `${token}:mp4:${streamUrl}:${start}-${end}`;
 }
 
 export async function getWarmPreviewEntry(
@@ -93,12 +108,111 @@ export function setWarmPreviewEntry(
   warmMediaCache.set(cacheKey, entry);
 }
 
+/**
+ * Registers ordered segment adjacency from a media `.m3u8` playlist onto the preview session
+ * so serving segment `k` immediately triggers background read-ahead for segments `k+1` and `k+2`.
+ */
+export function registerHlsPlaylistSegments(
+  session: PreviewSession,
+  manifestText: string,
+  baseUrl: string,
+): void {
+  const nextMap = extractHlsNextSegmentMap(manifestText, baseUrl, 2);
+  if (nextMap.size === 0) return;
+  if (!session.hlsNextSegments) {
+    session.hlsNextSegments = new Map();
+  }
+  for (const [segUrl, upcoming] of nextMap.entries()) {
+    session.hlsNextSegments.set(segUrl, upcoming);
+  }
+  // Keep per-session map bounded on marathon playlists
+  if (session.hlsNextSegments.size > 12_000) {
+    session.hlsNextSegments = nextMap;
+  }
+}
+
+/**
+ * Fire-and-forget background read-ahead for the next 2 HLS segments after `currentSegmentUrl`.
+ */
+export function prefetchNextHlsSegments(
+  session: PreviewSession,
+  currentSegmentUrl: string,
+): void {
+  const upcoming = session.hlsNextSegments?.get(currentSegmentUrl);
+  if (!upcoming || upcoming.length === 0) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
+  void Promise.allSettled(
+    upcoming.map((segUrl) =>
+      fetchIntoWarmCache(
+        session.token,
+        segUrl,
+        session.referer,
+        controller.signal,
+        MAX_READAHEAD_ENTRY_BYTES,
+      ),
+    ),
+  ).finally(() => clearTimeout(timer));
+}
+
+/**
+ * Fire-and-forget background read-ahead for a specific MP4 byte range `[start, end]`.
+ */
+export function prefetchMp4RangeInBackground(
+  session: PreviewSession,
+  streamUrl: string,
+  start: number,
+  end: number,
+): void {
+  const expectedBytes = end - start + 1;
+  if (expectedBytes <= 0 || expectedBytes > MAX_READAHEAD_ENTRY_BYTES) return;
+  const key = buildMp4RangeCacheKey(session.token, streamUrl, start, end);
+  if (warmMediaCache.get(key)) return;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12_000);
+  void warmMediaCache
+    .getOrLoad(key, async () => {
+      await assertSafeExternalUrl(streamUrl);
+      const headers: Record<string, string> = {
+        Range: `bytes=${start}-${end}`,
+      };
+      if (session.referer) headers.Referer = session.referer;
+      const { response, finalUrl } = await safeFetch(streamUrl, {
+        signal: controller.signal,
+        timeoutMs: 11_000,
+        headers,
+      });
+      if (!response.ok && response.status !== 206) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
+      const lenHeader = response.headers.get('content-length');
+      if (lenHeader && Number(lenHeader) > MAX_READAHEAD_ENTRY_BYTES) {
+        await response.body?.cancel().catch(() => {});
+        return null;
+      }
+      const buf = Buffer.from(await response.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_READAHEAD_ENTRY_BYTES) {
+        return null;
+      }
+      return {
+        body: buf,
+        contentType: response.headers.get('content-type') || 'video/mp4',
+        finalUrl,
+        status: response.status === 206 ? 206 : 200,
+        contentRange: response.headers.get('content-range') || undefined,
+      };
+    })
+    .finally(() => clearTimeout(timer));
+}
+
 async function fetchIntoWarmCache(
   token: string,
   targetUrl: string,
   referer: string | undefined,
   signal: AbortSignal,
-  maxBytes = 4 * 1024 * 1024,
+  maxBytes = MAX_READAHEAD_ENTRY_BYTES,
 ): Promise<WarmCacheEntry | null> {
   const key = buildWarmUrlKey(token, targetUrl);
   return warmMediaCache.getOrLoad(key, async () => {
@@ -143,7 +257,7 @@ export function warmPreviewSession(session: PreviewSession, startSeconds = 0): v
     try {
       if (session.kind === 'mp4') {
         const key = buildMp4HeadCacheKey(session.token, session.streamUrl);
-        await warmMediaCache.getOrLoad(key, async () => {
+        const headEntry = await warmMediaCache.getOrLoad(key, async () => {
           await assertSafeExternalUrl(session.streamUrl);
           const headers: Record<string, string> = {
             Range: `bytes=0-${REMOTE_INITIAL_PROBE_BYTES - 1}`,
@@ -175,6 +289,15 @@ export function warmPreviewSession(session: PreviewSession, startSeconds = 0): v
             contentRange: response.headers.get('content-range') || undefined,
           };
         });
+        // Predict the exact next MP4 byte range (oversized head `moov` or EOF `moov` tail)
+        // and warm it into RAM before the browser finishes parsing the initial probe.
+        if (headEntry) {
+          const totalBytes = parseContentRangeTotalBytes(headEntry.contentRange);
+          const inspection = inspectMp4HeadBoxes(headEntry.body, totalBytes);
+          for (const range of inspection.suggestedWarmRanges) {
+            prefetchMp4RangeInBackground(session, session.streamUrl, range.start, range.end);
+          }
+        }
         return;
       }
 
@@ -210,7 +333,7 @@ export function warmPreviewSession(session: PreviewSession, startSeconds = 0): v
         const primaryVariantUrl = targets.variantPlaylistUrls[0];
         const secondaryVariantUrl = targets.variantPlaylistUrls[1];
 
-        const [primaryVarEntry, audioEntry] = await Promise.all([
+        const [primaryVarEntry, audioEntry, secondaryVarEntry] = await Promise.all([
           primaryVariantUrl
             ? fetchIntoWarmCache(session.token, primaryVariantUrl, session.referer, controller.signal, 2 * 1024 * 1024)
             : Promise.resolve(null),
@@ -224,21 +347,32 @@ export function warmPreviewSession(session: PreviewSession, startSeconds = 0): v
 
         const segTasks: Promise<unknown>[] = [];
         if (primaryVarEntry) {
+          const primaryText = primaryVarEntry.body.toString('utf8');
+          registerHlsPlaylistSegments(session, primaryText, primaryVarEntry.finalUrl);
           const varTargets = extractHlsWarmupTargets(
-            primaryVarEntry.body.toString('utf8'),
+            primaryText,
             primaryVarEntry.finalUrl,
             startSeconds,
           );
           if (varTargets.initSegmentUrl) {
             segTasks.push(fetchIntoWarmCache(session.token, varTargets.initSegmentUrl, session.referer, controller.signal));
           }
-          if (varTargets.segmentUrls[0]) {
-            segTasks.push(fetchIntoWarmCache(session.token, varTargets.segmentUrls[0], session.referer, controller.signal));
+          for (const segUrl of varTargets.segmentUrls.slice(0, 2)) {
+            segTasks.push(fetchIntoWarmCache(session.token, segUrl, session.referer, controller.signal));
           }
         }
+        if (secondaryVarEntry) {
+          registerHlsPlaylistSegments(
+            session,
+            secondaryVarEntry.body.toString('utf8'),
+            secondaryVarEntry.finalUrl,
+          );
+        }
         if (audioEntry) {
+          const audioText = audioEntry.body.toString('utf8');
+          registerHlsPlaylistSegments(session, audioText, audioEntry.finalUrl);
           const audTargets = extractHlsWarmupTargets(
-            audioEntry.body.toString('utf8'),
+            audioText,
             audioEntry.finalUrl,
             startSeconds,
           );
@@ -251,6 +385,7 @@ export function warmPreviewSession(session: PreviewSession, startSeconds = 0): v
         }
         await Promise.allSettled(segTasks);
       } else {
+        registerHlsPlaylistSegments(session, manifestText, manifestFinalUrl);
         const segTasks: Promise<unknown>[] = [];
         if (targets.initSegmentUrl) {
           segTasks.push(fetchIntoWarmCache(session.token, targets.initSegmentUrl, session.referer, controller.signal));
@@ -301,13 +436,15 @@ export function rewriteHlsManifest(
   manifestText: string,
   baseUrl: string,
   token: string,
+  options?: { thumb?: boolean },
 ): string {
   const proxyPrefix = `/api/preview/hls/${encodeURIComponent(token)}?u=`;
+  const thumbSuffix = options?.thumb ? '&thumb=1' : '';
 
   const toProxyUrl = (rawRef: string): string => {
     try {
       const resolved = new URL(rawRef.trim(), baseUrl).toString();
-      return `${proxyPrefix}${encodeURIComponent(resolved)}`;
+      return `${proxyPrefix}${encodeURIComponent(resolved)}${thumbSuffix}`;
     } catch {
       return rawRef;
     }
@@ -503,6 +640,7 @@ function buildPreviewInfoFromExtracted(params: {
     activeQualityId,
     activeQualityHeight,
     qualities: qualityOptions.length > 0 ? qualityOptions : undefined,
+    ...(extracted.skipSegments ? { skipSegments: extracted.skipSegments } : {}),
   };
 }
 
@@ -691,9 +829,33 @@ async function resolvePreviewSessionUncached(
   let embedUrl = buildPlatformEmbedUrl(targetUrl);
 
   try {
-    // Tier 1: Direct ad-free stream at requested quality (defaults to unrestricted 'best' maximum!)
-    const extracted = await extractStreamForUrl(targetUrl, requestedQuality, signal);
+    // Tier 1: Direct ad-free stream at requested quality (prefer adaptive HLS on VK for instant startup!)
+    const extracted = await extractStreamForUrl(targetUrl, requestedQuality, signal, undefined, {
+      preferHls: true,
+    });
     await assertSafeExternalUrl(extracted.streamUrl);
+
+    // Enrich anime episodes (AnimeVost, YummyAnime, Anime365, etc.) with verified AniSkip OP/ED timestamps
+    if (
+      !extracted.skipSegments &&
+      (platform === 'animevost' ||
+        platform === 'anime' ||
+        platform === 'anime365' ||
+        platform === 'animego' ||
+        platform === 'anilibria' ||
+        /серия\s*\d+/i.test(extracted.title || fallbackTitle || ''))
+    ) {
+      const verifiedSkips = await fetchVerifiedAnimeSkipSegments({
+        title: extracted.title || fallbackTitle || '',
+        originalTitle: extracted.originalTitle,
+        sourceUrl: targetUrl,
+        durationSeconds: extracted.durationSeconds ?? fallbackDuration,
+        signal,
+      }).catch(() => undefined);
+      if (verifiedSkips) {
+        extracted.skipSegments = verifiedSkips;
+      }
+    }
 
     return buildPreviewInfoFromExtracted({
       extracted,
@@ -722,7 +884,8 @@ async function resolvePreviewSessionUncached(
           requestedQuality,
           signal,
           deps: {
-            extractStream: (u, q, sig) => extractStreamForUrl(u, q, sig),
+            extractStream: (u, q, sig) =>
+              extractStreamForUrl(u, q, sig, undefined, { preferHls: true }),
           },
         });
         if (mirror) {

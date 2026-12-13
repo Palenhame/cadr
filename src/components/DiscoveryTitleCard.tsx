@@ -1,7 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Info, Search } from 'lucide-react';
+import { Info, Search, ZoomIn } from 'lucide-react';
 import type { DiscoveryTitleCard as DiscoveryTitleCardModel, MediaContentType } from '../shared/types';
 import { getThumbnailSrc, PLATFORM_FALLBACK_IMAGES } from '../lib/covers';
+import { ImageLightboxModal } from './ImageLightboxModal';
 
 const CONTENT_TYPE_LABELS: Record<MediaContentType, string> = {
   movie: 'Фильм',
@@ -42,6 +43,8 @@ export function DiscoveryTitleCard({
 }: DiscoveryTitleCardProps) {
   const [activeIndex, setActiveIndex] = useState(0);
   const [failedUrls, setFailedUrls] = useState<string[]>([]);
+  const [portraitUrls, setPortraitUrls] = useState<Record<string, boolean>>({});
+  const [isLightboxOpen, setIsLightboxOpen] = useState(false);
 
   const candidateUrls = useMemo(() => {
     const unique: string[] = [];
@@ -66,6 +69,7 @@ export function DiscoveryTitleCard({
   const displaySrc = activeUrl
     ? getThumbnailSrc(activeUrl, 'web')
     : PLATFORM_FALLBACK_IMAGES.web;
+  const isActivePortrait = Boolean(activeUrl && portraitUrls[activeUrl]);
 
   const markFailed = (url: string) => {
     setFailedUrls((prev) => (prev.includes(url) ? prev : [...prev, url]));
@@ -83,26 +87,57 @@ export function DiscoveryTitleCard({
       data-title-name={card.title}
       className="flex flex-col overflow-hidden rounded-xl border border-slate-200 bg-white transition-colors duration-150 hover:border-slate-300 dark:border-slate-800 dark:bg-[#111827] dark:hover:border-slate-700"
     >
-      {/* Clickable 16:9 still frame */}
+      {/* Clickable 16:9 still frame — opens full-size lightbox preview (never triggers title search) */}
       <button
         type="button"
-        disabled={disabled}
-        onClick={() => onSelect(card)}
-        aria-label={`Найти видео и серии для «${card.title}»`}
-        className="group relative aspect-video w-full overflow-hidden bg-slate-100 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB] disabled:opacity-60 dark:bg-slate-900"
+        disabled={visibleUrls.length === 0}
+        onClick={() => {
+          if (visibleUrls.length > 0) {
+            setIsLightboxOpen(true);
+          }
+        }}
+        data-testid="discovery-card-image-btn"
+        aria-label={`Открыть кадр «${card.title}» поближе`}
+        className="group relative aspect-video w-full cursor-zoom-in overflow-hidden bg-slate-900 text-left focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[#2563EB] disabled:cursor-default"
       >
+        {isActivePortrait && (
+          <img
+            src={displaySrc}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className="pointer-events-none absolute inset-0 h-full w-full scale-110 object-cover opacity-45 blur-md"
+          />
+        )}
         <img
           src={displaySrc}
           alt={`Кадр из «${card.title}»`}
           referrerPolicy="no-referrer"
           loading="lazy"
+          onLoad={(e) => {
+            if (!activeUrl) return;
+            const img = e.currentTarget;
+            if (img.naturalWidth > 0 && img.naturalHeight > img.naturalWidth * 1.1) {
+              setPortraitUrls((prev) => (prev[activeUrl] ? prev : { ...prev, [activeUrl]: true }));
+            }
+          }}
           onError={() => {
             if (activeUrl) {
               markFailed(activeUrl);
             }
           }}
-          className="h-full w-full object-cover transition-transform duration-300 group-hover:scale-[1.02]"
+          className={`relative h-full w-full transition-transform duration-300 group-hover:scale-[1.02] ${
+            isActivePortrait ? 'object-contain' : 'object-cover'
+          }`}
         />
+        {visibleUrls.length > 0 && (
+          <span
+            aria-hidden="true"
+            className="pointer-events-none absolute top-2 right-2 inline-flex h-7 w-7 items-center justify-center rounded-lg bg-slate-950/65 text-white opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-visible:opacity-100"
+          >
+            <ZoomIn className="h-3.5 w-3.5" />
+          </span>
+        )}
         {visibleUrls.length > 1 && (
           <span className="pointer-events-none absolute right-2 bottom-2 rounded bg-slate-950/75 px-1.5 py-0.5 font-mono text-[11px] font-medium text-white tabular-nums">
             {safeIndex + 1}/{visibleUrls.length}
@@ -220,6 +255,15 @@ export function DiscoveryTitleCard({
           <span>Найти видео и серии</span>
         </button>
       </div>
+
+      <ImageLightboxModal
+        isOpen={isLightboxOpen}
+        images={visibleUrls}
+        initialIndex={safeIndex}
+        title={card.title}
+        subtitle={[card.originalTitle, card.year].filter(Boolean).join(' · ') || undefined}
+        onClose={() => setIsLightboxOpen(false)}
+      />
     </article>
   );
 }

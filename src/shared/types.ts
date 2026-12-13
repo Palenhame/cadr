@@ -101,6 +101,10 @@ export interface SelectedTitlePick {
   contentType?: MediaContentType;
   year?: string;
   country?: string;
+  episodesInfo?: string;
+  description?: string;
+  matchReason?: string;
+  searchQuery?: string;
 }
 
 export interface DiscoveryTitleCard extends TitleSuggestionCard {
@@ -199,6 +203,16 @@ export interface EpisodesResponse {
   episodes: EpisodeItem[];
 }
 
+export interface PreviewSkipSegment {
+  start: number;
+  end: number;
+}
+
+export interface PreviewSkipSegments {
+  opening?: PreviewSkipSegment;
+  ending?: PreviewSkipSegment;
+}
+
 export interface PreviewInfo {
   token: string;
   kind: 'mp4' | 'hls' | 'embed';
@@ -218,6 +232,7 @@ export interface PreviewInfo {
   activeQualityId?: string;
   activeQualityHeight?: number;
   qualities?: PreviewQualityOption[];
+  skipSegments?: PreviewSkipSegments;
 }
 
 export interface PreviewQualityOption {

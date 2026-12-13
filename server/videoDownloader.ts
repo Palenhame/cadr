@@ -4,9 +4,11 @@ import fs from 'node:fs/promises';
 import type {
   DownloadJob,
   LibraryVideo,
+  PreviewSkipSegments,
   VideoPlatform,
   VideoQuality,
 } from '../src/shared/types.ts';
+import { normalizeSkipSegments } from '../src/shared/playerEnhancements.ts';
 import {
   detectPlatform,
   extractAnilibriaSlug,
@@ -106,6 +108,8 @@ export interface ExtractedStream {
   variants?: ParsedStreamVariant[];
   prefetchedManifestText?: string;
   prefetchedManifestUrl?: string;
+  skipSegments?: PreviewSkipSegments;
+  originalTitle?: string;
 }
 
 interface ActiveJobHandle {
@@ -185,6 +189,7 @@ export async function resolveHlsVariants(
   quality: VideoQuality,
   signal: AbortSignal,
   referer?: string,
+  options?: { preferAdaptiveMaster?: boolean },
 ): Promise<{
   streamUrl: string;
   selectedHeight?: number;
@@ -232,6 +237,27 @@ export async function resolveHlsVariants(
             kind: 'hls',
           },
         ],
+      };
+    }
+
+    // For adaptive streaming previews at 'best' quality with multiple bitrate tiers,
+    // serve the master manifest as the default 'auto' option so hls.js starts in <300ms on a small
+    // segment and smoothly upgrades up to full HD/4K while still letting users lock any exact resolution.
+    if (options?.preferAdaptiveMaster && quality === 'best' && variants.length > 1) {
+      const topHeight = variants[0].height ?? 0;
+      const adaptiveOption: ParsedStreamVariant = {
+        id: 'auto',
+        label: topHeight > 0 ? `Авто (до ${formatResolutionHeight(topHeight)})` : 'Авто',
+        height: topHeight > 0 ? topHeight : undefined,
+        streamUrl: resolvedMasterUrl,
+        kind: 'hls',
+      };
+      return {
+        streamUrl: resolvedMasterUrl,
+        selectedHeight: topHeight > 0 ? topHeight : undefined,
+        manifestText: isM3u8 ? text : undefined,
+        manifestUrl: isM3u8 ? resolvedMasterUrl : undefined,
+        variants: [adaptiveOption, ...variants],
       };
     }
 
@@ -424,6 +450,7 @@ async function parseVkPayloadForStream(
   payloadText: string,
   quality: VideoQuality,
   signal: AbortSignal,
+  options?: { preferHls?: boolean },
 ): Promise<ExtractedStream | null> {
   const referer = 'https://vkvideo.ru/';
   const durMatch = payloadText.match(/"duration"\s*:\s*(\d+)/);
@@ -442,6 +469,48 @@ async function parseVkPayloadForStream(
   const rawThumb = thumbMatch?.[1] ? unescapeJsonUrl(thumbMatch[1]) : undefined;
   const thumbnail = rawThumb && isSafeHttpUrl(rawThumb) ? rawThumb : undefined;
   const durationSeconds = durMatch ? Number(durMatch[1]) : undefined;
+
+  const tryExtractVkHls = async (): Promise<ExtractedStream | null> => {
+    const hlsMatch = payloadText.match(
+      /"hls(?:_ondemand)?"\s*:\s*"(https?:\\?\/\\?\/[^"]+\.m3u8[^"]*)"/i,
+    );
+    if (!hlsMatch?.[1]) return null;
+    const hlsUrl = unescapeJsonUrl(hlsMatch[1]);
+    if (!isSafeHttpUrl(hlsUrl)) return null;
+    try {
+      await assertSafeExternalUrl(hlsUrl);
+      const resolvedHls = await resolveHlsVariants(hlsUrl, quality, signal, referer, {
+        preferAdaptiveMaster: Boolean(options?.preferHls),
+      });
+      // Only accept HLS when we confirmed a valid M3U8 playlist or parsed bitrate variants
+      if (!resolvedHls.manifestText && resolvedHls.variants.length === 0) {
+        return null;
+      }
+      await assertSafeExternalUrl(resolvedHls.streamUrl);
+      return {
+        streamUrl: resolvedHls.streamUrl,
+        kind: 'hls',
+        title,
+        channel,
+        durationSeconds,
+        thumbnail,
+        referer,
+        selectedHeight: resolvedHls.selectedHeight,
+        variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
+        prefetchedManifestText: resolvedHls.manifestText,
+        prefetchedManifestUrl: resolvedHls.manifestUrl,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  // For streaming preview, prefer VK's adaptive HLS stream when available:
+  // eliminates downloading multi-megabyte MP4 moov atoms (12+ MB on 4K movies) and starts in <0.5s.
+  if (options?.preferHls) {
+    const hlsResult = await tryExtractVkHls();
+    if (hlsResult) return hlsResult;
+  }
 
   const allHeights = [2160, 1440, 1080, 720, 480, 360, 240];
   const collectedMp4Variants: ParsedStreamVariant[] = [];
@@ -493,27 +562,10 @@ async function parseVkPayloadForStream(
     }
   }
 
-  // Fallback to HLS stream URL
-  const hlsMatch = payloadText.match(
-    /"hls(?:_ondemand)?"\s*:\s*"(https?:\\?\/\\?\/[^"]+\.m3u8[^"]*)"/i,
-  );
-  if (hlsMatch?.[1]) {
-    const hlsUrl = unescapeJsonUrl(hlsMatch[1]);
-    if (isSafeHttpUrl(hlsUrl)) {
-      const resolvedHls = await resolveHlsVariants(hlsUrl, quality, signal, referer);
-      await assertSafeExternalUrl(resolvedHls.streamUrl);
-      return {
-        streamUrl: resolvedHls.streamUrl,
-        kind: 'hls',
-        title,
-        channel,
-        durationSeconds,
-        thumbnail,
-        referer,
-        selectedHeight: resolvedHls.selectedHeight,
-        variants: resolvedHls.variants.length > 0 ? resolvedHls.variants : undefined,
-      };
-    }
+  // Fallback to HLS stream URL when MP4 wasn't available or preferred
+  if (!options?.preferHls) {
+    const hlsResult = await tryExtractVkHls();
+    if (hlsResult) return hlsResult;
   }
 
   return null;
@@ -523,6 +575,7 @@ async function extractVkVideoStream(
   url: string,
   quality: VideoQuality,
   signal: AbortSignal,
+  options?: { preferHls?: boolean },
 ): Promise<ExtractedStream> {
   const vkIds = extractVkVideoIds(url);
   if (!vkIds) {
@@ -573,7 +626,7 @@ async function extractVkVideoStream(
       const buf = await response.arrayBuffer();
       const ct = (response.headers.get('content-type') || '').toLowerCase();
       const decoded = new TextDecoder(ct.includes('1251') ? 'windows-1251' : 'utf-8').decode(buf);
-      const parsed = await parseVkPayloadForStream(decoded, quality, signal);
+      const parsed = await parseVkPayloadForStream(decoded, quality, signal, options);
       if (parsed) return parsed;
     } catch {
       // Try next endpoint
@@ -601,7 +654,7 @@ async function extractVkVideoStream(
       if (!response.ok) continue;
       const html = await response.text();
       lastHtml = html;
-      const parsed = await parseVkPayloadForStream(html, quality, signal);
+      const parsed = await parseVkPayloadForStream(html, quality, signal, options);
       if (parsed) return parsed;
     } catch {
       // Try next candidate
@@ -1028,6 +1081,8 @@ async function extractAnilibriaStream(
       hls_1080?: string | null;
       hls_720?: string | null;
       hls_480?: string | null;
+      opening?: { start?: number | null; stop?: number | null } | null;
+      ending?: { start?: number | null; stop?: number | null } | null;
     }>;
   }
 
@@ -1110,6 +1165,11 @@ async function extractAnilibriaStream(
       : `${usedHost}${posterRel}`
     : undefined;
 
+  const skipSegments = normalizeSkipSegments({
+    opening: chosen.opening,
+    ending: chosen.ending,
+  });
+
   return {
     streamUrl: selected.streamUrl,
     kind: 'hls',
@@ -1123,7 +1183,67 @@ async function extractAnilibriaStream(
     referer: `${usedHost}/`,
     selectedHeight: selected.height,
     variants,
+    ...(skipSegments ? { skipSegments } : {}),
   };
+}
+
+async function probeMp4StreamReachable(
+  streamUrl: string,
+  signal: AbortSignal,
+  referer?: string,
+): Promise<boolean> {
+  try {
+    await assertSafeExternalUrl(streamUrl);
+    const { response } = await safeFetch(streamUrl, {
+      method: 'GET',
+      signal,
+      timeoutMs: 3800,
+      headers: {
+        Range: 'bytes=0-1',
+        ...(referer ? { Referer: referer } : {}),
+      },
+    });
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    await response.body?.cancel().catch(() => {});
+    const isErrorPage = ct.includes('text/html') || ct.includes('application/json') || ct.includes('text/plain');
+    return (response.ok || response.status === 206) && !isErrorPage;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * AnimeVost API frequently emits synthetic `/720/<id>.mp4` URLs that return HTTP 404
+ * on older releases where only the 480p `std` MP4 actually exists on the CDN.
+ * Verifies the HD variant before returning it, dropping dead 720p URLs and attaching
+ * `std` as a fallbackStreamUrl when HD is reachable.
+ */
+export async function resolvePlayableAnimeVostVariants(
+  rawVariants: ParsedStreamVariant[],
+  probeUrl: (url: string) => Promise<boolean>,
+): Promise<ParsedStreamVariant[]> {
+  const normalized = normalizeStreamVariants(rawVariants);
+  if (normalized.length <= 1) return normalized;
+
+  const hdVariant = normalized.find((v) => (v.height ?? 0) >= 720);
+  const stdVariant = normalized.find((v) => (v.height ?? 0) < 720);
+  if (!hdVariant || !stdVariant) return normalized;
+
+  const hdAlive = await probeUrl(hdVariant.streamUrl);
+  if (!hdAlive) {
+    return normalized.filter((v) => v.id !== hdVariant.id);
+  }
+
+  return normalized.map((v) =>
+    v.id === hdVariant.id
+      ? {
+          ...v,
+          fallbackStreamUrls: Array.from(
+            new Set([...(v.fallbackStreamUrls ?? []), stdVariant.streamUrl]),
+          ),
+        }
+      : v,
+  );
 }
 
 async function extractAnimeVostStream(
@@ -1181,7 +1301,7 @@ async function extractAnimeVostStream(
       ? normalizedList.find((e) => e.num === requestedEp)
       : undefined) ?? normalizedList[0];
 
-  // AnimeVost API natively provides hd (720p) and std (480p) — label both honestly
+  // AnimeVost API natively provides hd (720p) and std (480p) — verify hd exists so dead 404 720p URLs never crash playback
   const rawVariants: ParsedStreamVariant[] = [];
   if (typeof chosen.hd === 'string' && isSafeHttpUrl(chosen.hd)) {
     rawVariants.push({ id: '720p', label: '720p', height: 720, kind: 'mp4', streamUrl: chosen.hd });
@@ -1189,7 +1309,9 @@ async function extractAnimeVostStream(
   if (typeof chosen.std === 'string' && isSafeHttpUrl(chosen.std)) {
     rawVariants.push({ id: '480p', label: '480p', height: 480, kind: 'mp4', streamUrl: chosen.std });
   }
-  const variants = normalizeStreamVariants(rawVariants);
+  const variants = await resolvePlayableAnimeVostVariants(rawVariants, (u) =>
+    probeMp4StreamReachable(u, signal, 'https://animevost.org/'),
+  );
   const selected = selectStreamVariantForQuality(variants, quality);
 
   if (!selected) {
@@ -1199,6 +1321,7 @@ async function extractAnimeVostStream(
   await assertSafeExternalUrl(selected.streamUrl);
 
   let title = 'Аниме AnimeVost';
+  let rawFullTitle: string | undefined;
   let thumbnail = chosen.preview && isSafeHttpUrl(chosen.preview) ? chosen.preview : undefined;
   if (infoRes?.response.ok) {
     try {
@@ -1207,6 +1330,7 @@ async function extractAnimeVostStream(
       };
       const item = infoJson.data?.[0];
       if (item?.title) {
+        rawFullTitle = item.title.trim();
         title = item.title.split('/')[0].replace(/\[[^\]]+\]/g, '').trim() || item.title.trim();
       }
       if (!thumbnail && item?.urlImagePreview && isSafeHttpUrl(item.urlImagePreview)) {
@@ -1221,6 +1345,7 @@ async function extractAnimeVostStream(
     streamUrl: selected.streamUrl,
     kind: 'mp4',
     title: `${title} — Серия ${chosen.num}`,
+    originalTitle: rawFullTitle,
     channel: 'AnimeVost',
     thumbnail,
     referer: 'https://animevost.org/',
@@ -2611,6 +2736,7 @@ export async function extractStreamForUrl(
   quality: VideoQuality,
   signal: AbortSignal,
   jobId?: string,
+  options?: { preferHls?: boolean },
 ): Promise<ExtractedStream> {
   const platform = detectPlatform(url);
   if (platform === 'youtube') {
@@ -2620,7 +2746,7 @@ export async function extractStreamForUrl(
     return extractRutubeStream(url, quality, signal);
   }
   if (platform === 'vk') {
-    return extractVkVideoStream(url, quality, signal);
+    return extractVkVideoStream(url, quality, signal, options);
   }
   if (platform === 'anilibria') {
     return extractAnilibriaStream(url, quality, signal);

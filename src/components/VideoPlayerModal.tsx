@@ -251,10 +251,14 @@ export function VideoPlayerModal({
               <CinemaVideoPlayer
                 videoRef={videoRef}
                 src={streamUrl}
+                previewMediaUrl={streamUrl}
+                previewMediaKind="mp4"
                 autoPlay
                 poster={video.thumbnail || undefined}
                 title={video.title}
                 subtitle={subtitle}
+                mediaArtist={video.channel || platformLabel(video.platform)}
+                isEpisodic={/серия\s*\d+/i.test(video.title)}
                 durationHint={video.durationSeconds || 0}
                 playbackSpeed={playbackRate}
                 onPlaybackSpeedChange={setPlaybackRate}

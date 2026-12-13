@@ -381,6 +381,34 @@ export interface ParsedDiscoveryOutput {
 }
 
 /**
+ * Removes a trailing question sentence from `assistantMessage` when the model
+ * repeats its follow-up question both inside `assistantMessage` and in `question`.
+ */
+export function stripDuplicateQuestionFromMessage(
+  assistantMessage: string,
+  question?: string,
+): string {
+  const cleanMsg = assistantMessage.trim();
+  if (!cleanMsg || !question || !question.trim()) return cleanMsg;
+  if (!cleanMsg.includes('?')) return cleanMsg;
+
+  // Split into sentences preserving punctuation
+  const sentences = cleanMsg
+    .match(/[^.!?]+[.!?]+|[^.!?]+$/g)
+    ?.map((s) => s.trim())
+    .filter(Boolean);
+  if (!sentences || sentences.length <= 1) return cleanMsg;
+
+  // Drop trailing question sentence(s) if at least one non-question sentence remains
+  let end = sentences.length;
+  while (end > 1 && sentences[end - 1].endsWith('?')) {
+    end -= 1;
+  }
+  const kept = sentences.slice(0, end).join(' ').trim();
+  return kept.length >= 12 ? kept : cleanMsg;
+}
+
+/**
  * Parses structured JSON from the LLM discovery curator into strictly deduplicated
  * topPicks (for the chat) and secondaryPicks (for the closed-chat background grid),
  * guaranteeing zero overlap between topPicks and secondaryPicks and <= 1 card per title.
@@ -414,13 +442,14 @@ export function parseDiscoveryModelOutput(
     blocked,
   );
 
-  const assistantMessage =
+  const rawAssistantMessage =
     sanitizeText(obj.assistantMessage ?? obj.message ?? obj.summary, 420) ||
     (topPicks.length > 0
       ? 'Подобрал самые точные варианты под ваш запрос — и отложил запасные на экран за чатом.'
       : 'Расскажите чуть подробнее о настроении, жанре или формате — подберу точные тайтлы.');
 
   const question = sanitizeText(obj.question ?? obj.followUpQuestion, 200) || undefined;
+  const assistantMessage = stripDuplicateQuestionFromMessage(rawAssistantMessage, question);
   const options = parseDiscoveryOptions(obj.options ?? obj.quickReplies);
 
   return {

@@ -2,9 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeAdaptiveRangeWindow,
+  computeNextSequentialRange,
+  extractHlsNextSegmentMap,
   extractHlsWarmupTargets,
+  inspectMp4HeadBoxes,
   LOCAL_INITIAL_PROBE_BYTES,
   LOCAL_STREAM_CHUNK_BYTES,
+  parseContentRangeTotalBytes,
   REMOTE_INITIAL_PROBE_BYTES,
   REMOTE_STREAM_CHUNK_BYTES,
   WarmMediaCache,
@@ -21,13 +25,13 @@ test('computeAdaptiveRangeWindow returns compact initial probe for bytes=0- and 
   assert.equal(remoteInit.end, REMOTE_INITIAL_PROBE_BYTES - 1);
 
   const remoteMid = computeAdaptiveRangeWindow({
-    rangeHeader: 'bytes=262144-',
+    rangeHeader: `bytes=${REMOTE_INITIAL_PROBE_BYTES}-`,
     mode: 'remote',
   });
   assert.equal(remoteMid.invalid, false);
   assert.equal(remoteMid.isInitialProbe, false);
-  assert.equal(remoteMid.start, 262144);
-  assert.equal(remoteMid.end, 262144 + REMOTE_STREAM_CHUNK_BYTES - 1);
+  assert.equal(remoteMid.start, REMOTE_INITIAL_PROBE_BYTES);
+  assert.equal(remoteMid.end, REMOTE_INITIAL_PROBE_BYTES + REMOTE_STREAM_CHUNK_BYTES - 1);
 
   const localInit = computeAdaptiveRangeWindow({
     rangeHeader: 'bytes=0-',
@@ -116,6 +120,75 @@ test('extractHlsWarmupTargets locates init map and exact segment for resumed sta
     'https://cdn.example.com/hls/seg2.m4s',
     'https://cdn.example.com/hls/seg3.m4s',
   ]);
+});
+
+test('extractHlsNextSegmentMap builds lookahead adjacency map for media playlists and ignores master manifests', () => {
+  const media = [
+    '#EXTM3U',
+    '#EXTINF:6.0,',
+    'seg0.ts',
+    '#EXTINF:6.0,',
+    'seg1.ts',
+    '#EXTINF:6.0,',
+    'seg2.ts',
+    '#EXTINF:6.0,',
+    'seg3.ts',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+
+  const map = extractHlsNextSegmentMap(media, 'https://cdn.example.com/hls/index.m3u8', 2);
+  assert.deepEqual(map.get('https://cdn.example.com/hls/seg0.ts'), [
+    'https://cdn.example.com/hls/seg1.ts',
+    'https://cdn.example.com/hls/seg2.ts',
+  ]);
+  assert.deepEqual(map.get('https://cdn.example.com/hls/seg2.ts'), [
+    'https://cdn.example.com/hls/seg3.ts',
+  ]);
+  assert.equal(map.has('https://cdn.example.com/hls/seg3.ts'), false);
+
+  const master = '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000000\nv480.m3u8\n';
+  assert.equal(extractHlsNextSegmentMap(master, 'https://cdn.example.com/master.m3u8').size, 0);
+});
+
+test('inspectMp4HeadBoxes detects oversized head moov and EOF moov tail prefetch targets', () => {
+  // Case 1: ftyp (32 bytes) followed by oversized moov (12 MiB) beyond 512 KiB initial probe
+  const headMoovBuf = Buffer.alloc(64);
+  headMoovBuf.writeUInt32BE(32, 0);
+  headMoovBuf.write('ftyp', 4, 'ascii');
+  headMoovBuf.writeUInt32BE(12 * 1024 * 1024, 32);
+  headMoovBuf.write('moov', 36, 'ascii');
+
+  const resHead = inspectMp4HeadBoxes(headMoovBuf, 100 * 1024 * 1024, 4 * 1024 * 1024);
+  assert.equal(resHead.moovAtEof, false);
+  assert.equal(resHead.moovStart, 32);
+  assert.deepEqual(resHead.suggestedWarmRanges, [
+    { start: 64, end: 64 + 4 * 1024 * 1024 - 1 },
+  ]);
+
+  // Case 2: ftyp (32 bytes) followed by mdat -> moov is at EOF
+  const eofMoovBuf = Buffer.alloc(64);
+  eofMoovBuf.writeUInt32BE(32, 0);
+  eofMoovBuf.write('ftyp', 4, 'ascii');
+  eofMoovBuf.writeUInt32BE(50 * 1024 * 1024, 32);
+  eofMoovBuf.write('mdat', 36, 'ascii');
+
+  const totalSize = 55 * 1024 * 1024;
+  const resEof = inspectMp4HeadBoxes(eofMoovBuf, totalSize);
+  assert.equal(resEof.moovAtEof, true);
+  assert.deepEqual(resEof.suggestedWarmRanges, [
+    { start: totalSize - 1024 * 1024, end: totalSize - 1 },
+  ]);
+});
+
+test('parseContentRangeTotalBytes and computeNextSequentialRange advance cleanly up to EOF', () => {
+  assert.equal(parseContentRangeTotalBytes('bytes 0-524287/10000000'), 10_000_000);
+  assert.equal(parseContentRangeTotalBytes('invalid'), undefined);
+
+  const next1 = computeNextSequentialRange(0, 524_287, 10_000_000, 4 * 1024 * 1024);
+  assert.deepEqual(next1, { start: 524_288, end: 524_288 + 4 * 1024 * 1024 - 1 });
+
+  const nextLast = computeNextSequentialRange(9_000_000, 9_999_999, 10_000_000, 4 * 1024 * 1024);
+  assert.equal(nextLast, null);
 });
 
 test('WarmMediaCache coalesces concurrent inflight fetches and enforces byte capacity LRU eviction', async () => {

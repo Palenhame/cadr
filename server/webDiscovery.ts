@@ -525,6 +525,12 @@ export interface EntityReleaseHint {
   sourceLabel?: string;
 }
 
+export interface EntityReconOptions {
+  expectedContentType?: MediaContentType;
+  originalTitle?: string;
+  year?: string;
+}
+
 export interface EntityReconResult {
   facts: EntityReconFact[];
   inferredTypeHint?: MediaContentType;
@@ -532,6 +538,60 @@ export interface EntityReconResult {
   resolvedTitles?: string[];
   referenceLinks?: SearchReferenceLink[];
   releaseHint?: EntityReleaseHint;
+}
+
+/**
+ * Pure guard deciding whether Stage 0 Shikimori anime lookup should be skipped.
+ * Prevents non-anime works (e.g. Pixar cartoon «Вперёд» 2020 or Hollywood movies/doramas)
+ * from being hijacked into unrelated Shikimori entries like «Вперёд, Анпанман!».
+ */
+export function shouldSkipShikimoriRecon(
+  cleanQuery: string,
+  options?: EntityReconOptions,
+): boolean {
+  if (options?.expectedContentType && options.expectedContentType !== 'anime') {
+    return true;
+  }
+  const hasExplicitAnimeWord = /(?:аниме|дунхуа|манга|ранобэ|anime|donghua)/i.test(cleanQuery);
+  if (
+    !hasExplicitAnimeWord &&
+    /(?:дорам|dorama|kdrama|cdrama|лакорн|с\s+живыми\s+акт|мультфильм|мультсериал|мультик|pixar|пиксар|disney|дисней|dreamworks|дримворкс|(?:^|\s)фильм(?:\s|$))/i.test(
+      cleanQuery,
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Builds a disambiguated Russian Wikipedia search term when structured metadata
+ * (contentType, year, originalTitle) is known from a selected title card.
+ */
+export function buildDisambiguatedWikiReconTerm(
+  rawTerm: string,
+  options?: EntityReconOptions,
+): string {
+  const base = rawTerm.trim();
+  if (!base || !options) return base;
+  const parts = [base];
+  const lower = base.toLowerCase();
+
+  if (options.expectedContentType === 'cartoon' && !/(?:мультфильм|мультсериал|мультик)/i.test(lower)) {
+    parts.push('мультфильм');
+  } else if (options.expectedContentType === 'movie' && !/(?:фильм|кино)/i.test(lower)) {
+    parts.push('фильм');
+  } else if (options.expectedContentType === 'series' && !/(?:сериал|дорам)/i.test(lower)) {
+    parts.push('сериал');
+  } else if (options.expectedContentType === 'anime' && !/(?:аниме|дунхуа)/i.test(lower)) {
+    parts.push('аниме');
+  }
+
+  const singleYear = options.year?.match(/\b((?:19|20)\d{2})\b/)?.[1];
+  if (singleYear && !lower.includes(singleYear)) {
+    parts.push(singleYear);
+  }
+  return parts.join(' ').trim();
 }
 
 const RECON_AUTHORITY_HOSTS = [
@@ -839,6 +899,7 @@ export function scoreWikipediaReconItems(
 async function fetchWikipediaReconData(
   cleanQuery: string,
   freeForm = false,
+  options?: EntityReconOptions,
 ): Promise<{
   facts: EntityReconFact[];
   dossierSummary?: string;
@@ -850,7 +911,9 @@ async function fetchWikipediaReconData(
     .replace(/(?:^|[^a-zа-яё0-9])(?:смотреть|онлайн|бесплатно|все\s+серии|hd|1080p?)(?=$|[^a-zа-яё0-9])/gi, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  const searchTerm = baseTitle.length >= 2 ? baseTitle : cleanQuery;
+  const coreTerm = baseTitle.length >= 2 ? baseTitle : cleanQuery;
+  const disambiguatedTerm = buildDisambiguatedWikiReconTerm(coreTerm, options);
+  const searchTerm = disambiguatedTerm || coreTerm;
   const wikiHeaders = {
     Accept: 'application/json',
     'User-Agent': 'VideoCatalogRecon/1.0 (https://localhost; media-entity-lookup)',
@@ -871,7 +934,41 @@ async function fetchWikipediaReconData(
 
   try {
     let items = await queryWikipedia(searchTerm);
-    let relevantItems = scoreWikipediaReconItems(items, searchTerm, freeForm);
+    const scoreAgainst = options?.expectedContentType ? coreTerm : searchTerm;
+    let relevantItems = scoreWikipediaReconItems(items, scoreAgainst, freeForm);
+
+    // When structured type/year options are passed, boost articles matching that exact format/year/originalTitle
+    if (options && relevantItems.length > 0) {
+      const targetYear = options.year?.match(/\b((?:19|20)\d{2})\b/)?.[1];
+      const origLower = options.originalTitle?.trim().toLowerCase();
+      relevantItems = [...relevantItems]
+        .map((entry) => {
+          const text = `${entry.item.title} ${stripHtml(entry.item.snippet || '')}`.toLowerCase();
+          let bonus = 0;
+          if (targetYear && text.includes(targetYear)) bonus += 35;
+          if (origLower && origLower.length >= 3 && text.includes(origLower)) bonus += 30;
+          if (options.expectedContentType === 'cartoon' && /(?:мультфильм|мультсериал|анимацион|pixar|disney|dreamworks)/i.test(text)) {
+            bonus += 30;
+          } else if (options.expectedContentType === 'movie' && /(?:фильм|кинокартина)/i.test(text)) {
+            bonus += 20;
+          } else if (options.expectedContentType === 'series' && /(?:телесериал|сериал|дорама)/i.test(text)) {
+            bonus += 20;
+          } else if (options.expectedContentType === 'anime' && /(?:аниме|манга|ранобэ)/i.test(text)) {
+            bonus += 25;
+          }
+          return { ...entry, score: entry.score + bonus };
+        })
+        .sort((a, b) => b.score - a.score);
+    }
+
+    // Fallback to raw coreTerm if disambiguated query returned 0 hits
+    if (relevantItems.length === 0 && searchTerm !== coreTerm) {
+      const retryRaw = await queryWikipedia(coreTerm);
+      if (retryRaw.length > 0) {
+        items = retryRaw;
+        relevantItems = scoreWikipediaReconItems(items, coreTerm, freeForm);
+      }
+    }
 
     // If free-form query had too many filler words ("как называется сериал про ..."), retry with distilled keywords
     if (freeForm && relevantItems.length === 0) {
@@ -1016,13 +1113,16 @@ const KNOWN_ANIME_ALIASES: Array<[RegExp, string]> = [
   [/нет\s+игры\s*[-—–]?\s*нет\s+жизни/i, 'Нет игры — нет жизни'],
 ];
 
-async function fetchShikimoriReconData(cleanQuery: string): Promise<{
+async function fetchShikimoriReconData(
+  cleanQuery: string,
+  options?: EntityReconOptions,
+): Promise<{
   facts: EntityReconFact[];
   resolvedTitles: string[];
   releaseHint?: EntityReleaseHint;
 }> {
-  // Skip Shikimori when user explicitly asks for live-action dorama/Hollywood movie
-  if (/(?:дорам|dorama|kdrama|cdrama|лакорн|с\s+живыми\s+акт)/i.test(cleanQuery)) {
+  // Skip Shikimori when expectedContentType is non-anime or user explicitly asks for cartoon/movie/dorama
+  if (shouldSkipShikimoriRecon(cleanQuery, options)) {
     return { facts: [], resolvedTitles: [] };
   }
   const requestedSeason = extractReconSeasonNumber(cleanQuery);
@@ -1182,18 +1282,23 @@ async function fetchShikimoriReconData(cleanQuery: string): Promise<{
  * AND live search engine BEFORE planning so GigaChat knows for a fact what the title is
  * (series, movie, anime, cartoon, or video), its cast/years/seasons/release status/sources.
  */
-export async function researchEntityViaSearchEngine(rawQuery: string): Promise<EntityReconResult> {
+export async function researchEntityViaSearchEngine(
+  rawQuery: string,
+  options?: EntityReconOptions,
+): Promise<EntityReconResult> {
   const clean = rawQuery.trim().slice(0, 120);
   if (clean.length < 2) return { facts: [] };
 
   const freeForm = isFreeFormDescriptiveQuery(clean);
   const broadQuery = isBroadOrAmbiguousQuery(clean);
+  const skipShikimori = shouldSkipShikimoriRecon(clean, options);
+  const webQueryBase = buildDisambiguatedWikiReconTerm(clean, options) || clean;
 
-  // Run Wikipedia, Shikimori (for non-broad queries), AND live web recommendation searches in parallel!
-  const wikiPromise = fetchWikipediaReconData(clean, freeForm || broadQuery);
+  // Run Wikipedia, Shikimori (ONLY when not broad/freeform and not explicitly non-anime), AND live web recommendation searches in parallel!
+  const wikiPromise = fetchWikipediaReconData(clean, freeForm || broadQuery, options);
   const shikiPromise =
-    !broadQuery && !freeForm
-      ? fetchShikimoriReconData(clean).catch(() => ({
+    !broadQuery && !freeForm && !skipShikimori
+      ? fetchShikimoriReconData(clean, options).catch(() => ({
           facts: [] as EntityReconFact[],
           resolvedTitles: [] as string[],
           releaseHint: undefined,
@@ -1206,9 +1311,9 @@ export async function researchEntityViaSearchEngine(rawQuery: string): Promise<E
   const webReconPromise =
     freeForm || broadQuery
       ? Promise.all([
-          fetchSearxngLinks(`${clean} википедия кинопоиск`, 1, 3, true).catch(() => []),
+          fetchSearxngLinks(`${webQueryBase} википедия кинопоиск`, 1, 3, true).catch(() => []),
           broadQuery
-            ? fetchSearxngLinks(`${clean} лучшие список названия`, 2, 4, true).catch(() => [])
+            ? fetchSearxngLinks(`${webQueryBase} лучшие список названия`, 2, 4, true).catch(() => [])
             : Promise.resolve<WebDiscoveryLink[]>([]),
         ]).then(([a, b]) => [...a, ...b])
       : Promise.resolve<WebDiscoveryLink[] | null>(null);
@@ -1224,7 +1329,9 @@ export async function researchEntityViaSearchEngine(rawQuery: string): Promise<E
 
   // For non-freeform queries, run SearXNG recon if Wikipedia/Shikimori lacked a clear media dossier
   if (!freeForm && !broadQuery && (!wikiData.dossierSummary || !wikiInferred)) {
-    webLinks = await fetchSearxngLinks(`${clean} википедия кинопоиск`, 1, 3, true).catch(() => []);
+    webLinks = await fetchSearxngLinks(`${webQueryBase} википедия кинопоиск`, 1, 3, true).catch(
+      () => [],
+    );
   }
 
   // For free-form/broad queries, if both Wikipedia and SearXNG returned sparse results, fall back to DuckDuckGo HTML
@@ -1380,6 +1487,378 @@ const WIKI_MEDIA_CONFIRM_RE =
 const WIKI_NON_MEDIA_REJECT_RE =
   /(?:приветств|жест|ритуал|политик|президент|министр|депутат|учёный|акт[её]р|актриса|певец|певица|город\s+в|река\s+в|деревня|значения|дисамбиг)/i;
 
+function parseSingleReleaseYear(rawYear?: string): number | null {
+  if (!rawYear) return null;
+  const m = String(rawYear).match(/(19|20)\d{2}/);
+  if (!m) return null;
+  const n = Number(m[0]);
+  return Number.isFinite(n) && n >= 1900 && n <= 2100 ? n : null;
+}
+
+export interface ImdbSuggestionEntry {
+  id?: string;
+  l?: string;
+  y?: number;
+  qid?: string;
+  q?: string;
+  i?: { imageUrl?: string; width?: number; height?: number };
+}
+
+/**
+ * Pure scorer for IMDb suggestion API entries.
+ * Strictly requires title match, rewards exact/close release year and matching contentType
+ * (movie vs tvSeries), and rejects actors (nm...) and wrong-era/wrong-type collisions.
+ */
+export function pickBestImdbSuggestion(
+  entries: ImdbSuggestionEntry[],
+  card: Pick<TitleSuggestionCard, 'title' | 'originalTitle' | 'contentType' | 'year'>,
+): ImdbSuggestionEntry | null {
+  const targetYear = parseSingleReleaseYear(card.year);
+  const targetTitles = [card.originalTitle, card.title]
+    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    .map((t) => normalizeReconText(t));
+
+  let best: { entry: ImdbSuggestionEntry; score: number } | null = null;
+
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const entry = entries[idx];
+    if (!entry?.id || !/^tt\d+$/i.test(entry.id) || !entry.l) continue;
+
+    const qid = (entry.qid || entry.q || '').toLowerCase();
+    // Skip behind-the-scenes videos, games, shorts, and podcast episodes
+    if (/(?:video\s*game|podcast|short|music\s*video|tv\s*episode)/i.test(qid) || qid === 'video') {
+      continue;
+    }
+
+    const candNorm = normalizeReconText(entry.l);
+    if (!candNorm) continue;
+    const candWords = candNorm.split(' ').filter(Boolean);
+
+    let titleScore = 0;
+    for (const targetNorm of targetTitles) {
+      if (candNorm === targetNorm) {
+        titleScore = Math.max(titleScore, 110);
+        continue;
+      }
+      const targetTokens = targetNorm.split(' ').filter((w) => w.length >= 2);
+      if (targetTokens.length === 0) continue;
+      const targetStems = targetTokens.map(stemToken);
+      const matchedTarget = targetTokens.filter((t, i) =>
+        reconTokenMatchesWords(t, targetStems[i], candWords),
+      ).length;
+      const coverage = matchedTarget / targetTokens.length;
+      const extraWords = Math.max(0, candWords.length - targetTokens.length);
+      if (coverage >= 1 && extraWords === 0) {
+        titleScore = Math.max(titleScore, 100);
+      } else if (coverage >= 1 && extraWords <= 2) {
+        titleScore = Math.max(titleScore, 80 - extraWords * 12);
+      } else if (targetTokens.length >= 2 && coverage >= 0.75 && extraWords <= 2) {
+        titleScore = Math.max(titleScore, 62 - extraWords * 10);
+      }
+    }
+
+    // Handle well-known stylistic equivalents like "Se7en" <-> "Seven"
+    if (
+      titleScore === 0 &&
+      targetTitles.some((t) => t.replace(/7/g, 'v') === candNorm || candNorm.replace(/7/g, 'v') === t)
+    ) {
+      titleScore = 95;
+    }
+
+    if (titleScore === 0) continue;
+
+    let score = titleScore - idx * 4;
+
+    const isSeriesQid = /(?:tvseries|tvminiseries|tv\s*series|tv\s*mini)/i.test(qid);
+    const isMovieQid = /(?:^movie$|^feature$|tvmovie|tv\s*movie)/i.test(qid);
+
+    if (card.contentType === 'series') {
+      if (isSeriesQid) score += 32;
+      else if (isMovieQid) score -= 28;
+    } else if (card.contentType === 'movie' || card.contentType === 'cartoon') {
+      if (isMovieQid) score += 28;
+      else if (isSeriesQid) score -= 24;
+    } else if (card.contentType === 'anime') {
+      if (isSeriesQid || isMovieQid) score += 16;
+    }
+
+    if (targetYear && typeof entry.y === 'number' && entry.y >= 1900) {
+      const diff = Math.abs(entry.y - targetYear);
+      if (diff === 0) score += 45;
+      else if (diff === 1) score += 28;
+      else if (diff === 2) score += 10;
+      else if (diff >= 4) score -= 50;
+      else score -= 18;
+    }
+
+    if (entry.i?.imageUrl) {
+      score += 8;
+    }
+
+    if (score >= 65 && (!best || score > best.score)) {
+      best = { entry, score };
+    }
+  }
+
+  return best?.entry ?? null;
+}
+
+function resizeImdbPosterUrl(rawUrl?: string): string | undefined {
+  if (!rawUrl || !isRealMediaImageUrl(rawUrl)) return undefined;
+  // Shrink multi-MB raw Amazon images to crisp 720px width so cards load rapidly
+  return rawUrl.replace(/\._V1_\.(jpg|jpeg|png|webp)$/i, '._V1_UX720_.$1');
+}
+
+async function isReachableImageUrl(url?: string, timeoutMs = 2200): Promise<boolean> {
+  if (!url || !isRealMediaImageUrl(url)) return false;
+  try {
+    const { response } = await safeFetch(url, { method: 'HEAD', timeoutMs });
+    await response.body?.cancel().catch(() => {});
+    if (!response.ok) return false;
+    const ct = (response.headers.get('content-type') || '').toLowerCase();
+    const len = Number(response.headers.get('content-length') || '0');
+    if (ct && !ct.startsWith('image/')) return false;
+    if (len > 0 && len < 1500) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function fetchImdbAndCinemetaMedia(
+  card: Pick<TitleSuggestionCard, 'title' | 'originalTitle' | 'contentType' | 'year'>,
+): Promise<{
+  poster?: string;
+  widescreenFrames: string[];
+  verifiedYear?: string;
+  verifiedMedia?: boolean;
+}> {
+  const queries: string[] = [];
+  if (card.originalTitle?.trim()) {
+    queries.push(card.originalTitle.trim());
+  }
+  if (card.title?.trim() && card.title.trim().toLowerCase() !== (card.originalTitle || '').trim().toLowerCase()) {
+    queries.push(card.title.trim());
+  }
+
+  let matched: ImdbSuggestionEntry | null = null;
+  for (const q of queries) {
+    try {
+      const { response } = await safeFetch(
+        `https://v3.sg.media-imdb.com/suggestion/x/${encodeURIComponent(q)}.json`,
+        { timeoutMs: 2800 },
+      );
+      if (!response.ok) continue;
+      const data = (await response.json()) as { d?: ImdbSuggestionEntry[] };
+      matched = pickBestImdbSuggestion(data.d ?? [], card);
+      if (matched) break;
+    } catch {
+      // Try next query
+    }
+  }
+
+  if (!matched?.id) {
+    return { widescreenFrames: [] };
+  }
+
+  const ttId = matched.id;
+  const qid = (matched.qid || matched.q || '').toLowerCase();
+  const cinemetaType = /(?:tvseries|tvminiseries|tv\s*series)/i.test(qid) ? 'series' : 'movie';
+  const fallbackPoster = resizeImdbPosterUrl(matched.i?.imageUrl);
+  const widescreenFrames: string[] = [];
+  let poster = fallbackPoster;
+
+  try {
+    const { response } = await safeFetch(
+      `https://v3-cinemeta.strem.io/meta/${cinemetaType}/${encodeURIComponent(ttId)}.json`,
+      { timeoutMs: 2600 },
+    );
+    if (response.ok) {
+      const payload = (await response.json()) as {
+        meta?: {
+          poster?: string;
+          background?: string;
+          videos?: Array<{ season?: number; episode?: number; thumbnail?: string }>;
+        };
+      };
+      const meta = payload.meta;
+      const candidateStills: string[] = [];
+      if (meta?.background && isRealMediaImageUrl(meta.background)) {
+        candidateStills.push(meta.background);
+      }
+      if (Array.isArray(meta?.videos) && meta.videos.length > 0) {
+        const s1 = meta.videos.filter((v) => (v.season ?? 1) >= 1 && v.thumbnail && isRealMediaImageUrl(v.thumbnail));
+        // Pick evenly spaced early episodes (ep 1, ep 2, ep 4) for visually diverse real stills
+        const picks = [s1[0], s1[1], s1[3] ?? s1[2]].filter(Boolean);
+        for (const v of picks) {
+          if (v?.thumbnail && !candidateStills.includes(v.thumbnail)) {
+            candidateStills.push(v.thumbnail);
+          }
+        }
+      }
+
+      // Verify widescreen stills actually exist (HEAD 200) in parallel so broken URLs never leak to UI
+      const checked = await Promise.all(
+        candidateStills.slice(0, 3).map(async (u) => ((await isReachableImageUrl(u, 2000)) ? u : null)),
+      );
+      for (const okUrl of checked) {
+        if (okUrl) widescreenFrames.push(okUrl);
+      }
+
+      if (!poster && meta?.poster && (await isReachableImageUrl(meta.poster, 1800))) {
+        poster = meta.poster;
+      }
+    }
+  } catch {
+    // Fallback: verify Metahub background directly by IMDb ID
+    const directBg = `https://images.metahub.space/background/medium/${ttId}/img`;
+    if (await isReachableImageUrl(directBg, 2000)) {
+      widescreenFrames.push(directBg);
+    }
+  }
+
+  return {
+    poster,
+    widescreenFrames,
+    verifiedYear: typeof matched.y === 'number' && matched.y >= 1900 ? String(matched.y) : undefined,
+    verifiedMedia: true,
+  };
+}
+
+async function fetchTvmazeMediaForSeries(
+  card: Pick<TitleSuggestionCard, 'title' | 'originalTitle' | 'year'>,
+): Promise<{ poster?: string; widescreenFrames: string[]; verifiedMedia?: boolean }> {
+  const q = (card.originalTitle || card.title || '').trim();
+  if (q.length < 2) return { widescreenFrames: [] };
+  const targetYear = parseSingleReleaseYear(card.year);
+
+  try {
+    const { response } = await safeFetch(
+      `https://api.tvmaze.com/search/shows?q=${encodeURIComponent(q)}`,
+      { timeoutMs: 2600 },
+    );
+    if (!response.ok) return { widescreenFrames: [] };
+    const list = (await response.json()) as Array<{
+      show?: {
+        id?: number;
+        name?: string;
+        premiered?: string;
+        image?: { original?: string; medium?: string };
+      };
+    }>;
+
+    const matched = list.find((entry) => {
+      const show = entry.show;
+      if (!show?.id || !show.name) return false;
+      if (!suggestionMatchesCandidateTitle(card, show.name)) return false;
+      if (targetYear && show.premiered) {
+        const py = parseSingleReleaseYear(show.premiered);
+        if (py && Math.abs(py - targetYear) > 3) return false;
+      }
+      return true;
+    })?.show;
+
+    if (!matched?.id) return { widescreenFrames: [] };
+
+    const poster = matched.image?.original || matched.image?.medium;
+    const widescreenFrames: string[] = [];
+
+    try {
+      const { response: epRes } = await safeFetch(
+        `https://api.tvmaze.com/shows/${matched.id}/episodes`,
+        { timeoutMs: 2400 },
+      );
+      if (epRes.ok) {
+        const eps = (await epRes.json()) as Array<{
+          image?: { original?: string; medium?: string };
+        }>;
+        const withImg = eps
+          .map((e) => e.image?.original || e.image?.medium)
+          .filter((u): u is string => Boolean(u && isRealMediaImageUrl(u)));
+        const picks = [withImg[0], withImg[1], withImg[3] ?? withImg[2]].filter(
+          (u): u is string => Boolean(u),
+        );
+        for (const u of picks) {
+          if (!widescreenFrames.includes(u)) widescreenFrames.push(u);
+        }
+      }
+    } catch {
+      // Poster is still usable
+    }
+
+    return {
+      poster: isRealMediaImageUrl(poster) ? poster : undefined,
+      widescreenFrames,
+      verifiedMedia: true,
+    };
+  } catch {
+    return { widescreenFrames: [] };
+  }
+}
+
+export function pickBestWikipediaSearchItem(
+  items: Array<{ title?: string; snippet?: string }>,
+  card: Pick<TitleSuggestionCard, 'title' | 'originalTitle' | 'contentType' | 'year'>,
+): { title: string; snippet?: string } | null {
+  const targetYear = parseSingleReleaseYear(card.year);
+  const targetNorms = [card.title, card.originalTitle]
+    .filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+    .map((t) => normalizeReconText(t));
+
+  let best: { item: { title: string; snippet?: string }; score: number } | null = null;
+
+  for (let idx = 0; idx < items.length; idx += 1) {
+    const item = items[idx];
+    if (!item.title) continue;
+    if (isGenericEncyclopediaTitle(item.title)) continue;
+    if (WIKI_NON_MEDIA_REJECT_RE.test(item.title)) continue;
+
+    const cleanArticleTitle = extractCleanMediaTitleFromReconTitle(item.title) || item.title;
+    if (!suggestionMatchesCandidateTitle(card, cleanArticleTitle)) continue;
+
+    const snip = stripHtml(item.snippet || '');
+    const combined = `${item.title} ${snip}`;
+    if (!WIKI_MEDIA_CONFIRM_RE.test(combined)) continue;
+
+    const cleanNorm = normalizeReconText(cleanArticleTitle);
+    let score = 50 - idx * 5;
+
+    // Strongly prefer exact clean title match (prevents "Достать ножи: Воскрешение покойника" beating "Достать ножи"!)
+    if (targetNorms.includes(cleanNorm)) {
+      score += 65;
+    } else {
+      const cleanWords = cleanNorm.split(' ').filter(Boolean);
+      const minTargetWords = Math.min(...targetNorms.map((t) => t.split(' ').filter(Boolean).length));
+      const extraWords = Math.max(0, cleanWords.length - minTargetWords);
+      score -= extraWords * 18;
+    }
+
+    if (targetYear) {
+      const yearsInText = Array.from(combined.matchAll(/\b(19\d{2}|20\d{2})\b/g)).map((m) =>
+        Number(m[1]),
+      );
+      if (yearsInText.includes(targetYear)) {
+        score += 35;
+      } else if (yearsInText.some((y) => Math.abs(y - targetYear) === 1)) {
+        score += 18;
+      } else if (yearsInText.length > 0 && yearsInText.every((y) => Math.abs(y - targetYear) >= 4)) {
+        score -= 35;
+      }
+    }
+
+    if (card.contentType === 'movie' && /(?:фильм|film|movie)/i.test(item.title)) score += 15;
+    if (card.contentType === 'series' && /(?:телесериал|сериал|series)/i.test(item.title)) score += 15;
+    if (card.contentType === 'anime' && /(?:аниме|anime)/i.test(combined)) score += 15;
+    if (card.contentType === 'cartoon' && /(?:мультфильм|мультсериал|animated)/i.test(combined)) score += 15;
+
+    if (!best || score > best.score) {
+      best = { item: { title: item.title, snippet: item.snippet }, score };
+    }
+  }
+
+  return best && best.score >= 35 ? best.item : null;
+}
+
 async function fetchWikipediaImageForTitle(
   card: Pick<TitleSuggestionCard, 'title' | 'originalTitle' | 'contentType' | 'country' | 'year'>,
   lang: 'ru' | 'en',
@@ -1415,23 +1894,15 @@ async function fetchWikipediaImageForTitle(
               ? ' television series'
               : '';
 
-    const searchUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(`${rawTitle}${suffix}`)}&format=json&srlimit=5`;
+    const yearHint = parseSingleReleaseYear(card.year);
+    const searchQuery = yearHint ? `${rawTitle}${suffix} ${yearHint}` : `${rawTitle}${suffix}`;
+    const searchUrl = `https://${lang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(searchQuery)}&format=json&srlimit=6`;
     const { response } = await safeFetch(searchUrl, { timeoutMs: 2800, headers: wikiHeaders });
     if (!response.ok) return {};
     const data = (await response.json()) as {
       query?: { search?: Array<{ title?: string; snippet?: string }> };
     };
-    const top = (data.query?.search ?? []).find((item) => {
-      if (!item.title) return false;
-      if (isGenericEncyclopediaTitle(item.title)) return false;
-      const cleanArticleTitle = extractCleanMediaTitleFromReconTitle(item.title);
-      if (!suggestionMatchesCandidateTitle(card, cleanArticleTitle || item.title)) return false;
-      const snip = stripHtml(item.snippet || '');
-      // Must actually look like a media article (never a generic gesture "Рукопожатие" or politician!)
-      if (!WIKI_MEDIA_CONFIRM_RE.test(`${item.title} ${snip}`)) return false;
-      if (WIKI_NON_MEDIA_REJECT_RE.test(item.title)) return false;
-      return true;
-    });
+    const top = pickBestWikipediaSearchItem(data.query?.search ?? [], card);
     if (!top?.title) return {};
 
     const slug = encodeURIComponent(top.title.trim().replace(/\s+/g, '_'));
@@ -1449,7 +1920,6 @@ async function fetchWikipediaImageForTitle(
     };
     const summaryText = `${sum.title || ''} ${sum.description || ''} ${sum.extract || ''}`;
     if (!WIKI_MEDIA_CONFIRM_RE.test(summaryText)) return {};
-    // Reject cross-country/cross-type mismatches (e.g. US Oscar movie "Moonlight" for a South Korean dorama!)
     if (
       card.contentType === 'series' &&
       /(?:художественный\s+фильм|американский\s+фильм|american\s+coming-of-age|feature\s+film)/i.test(
@@ -1480,10 +1950,15 @@ async function fetchWikipediaImageForTitle(
   }
 }
 
-async function fetchRutubeFramesForTitle(
+async function fetchStrictRutubeFallbackFrames(
   suggestion: TitleSuggestionCard,
-  limit = 4,
+  limit = 2,
 ): Promise<string[]> {
+  // Never run generic Rutube search for 1-word titles (e.g. "Семь", "Тьма", "Пи", "Связь")
+  // because Rutube returns unrelated Soviet movies, vlogs, and clickbait uploads containing that word.
+  const titleWords = normalizeReconText(suggestion.title).split(' ').filter((w) => w.length >= 3);
+  if (titleWords.length < 2) return [];
+
   try {
     const isAsianDorama =
       suggestion.contentType === 'series' &&
@@ -1503,8 +1978,8 @@ async function fetchRutubeFramesForTitle(
                 : '';
     const q = `${suggestion.title}${querySuffix}`.trim();
     const { response } = await safeFetch(
-      `https://rutube.ru/api/search/video/?query=${encodeURIComponent(q)}&page_size=10&format=json`,
-      { timeoutMs: 3200 },
+      `https://rutube.ru/api/search/video/?query=${encodeURIComponent(q)}&page_size=8&format=json`,
+      { timeoutMs: 2800 },
     );
     if (!response.ok) return [];
     const data = (await response.json()) as {
@@ -1519,6 +1994,7 @@ async function fetchRutubeFramesForTitle(
       /(?:^|[^a-zа-яё0-9])(?:аниме(?:-[a-zа-яё]+)?|anime|дунхуа|donghua|мультфильм|мультсериал|ова|ova|amv)(?=$|[^a-zа-яё0-9])/i;
     const DORAMA_FRAME_RE =
       /(?:^|[^a-zа-яё0-9])(?:дорам[аыуе]?|dorama|kdrama|cdrama|лакорн)(?=$|[^a-zа-яё0-9])/i;
+    const targetYear = parseSingleReleaseYear(suggestion.year);
     const frames: string[] = [];
     const seen = new Set<string>();
     for (const item of data.results ?? []) {
@@ -1528,8 +2004,11 @@ async function fetchRutubeFramesForTitle(
       if (suggestion.contentType === 'series' && item.title && ANIME_FRAME_RE.test(item.title)) continue;
       if (suggestion.contentType === 'anime' && item.title && DORAMA_FRAME_RE.test(item.title)) continue;
       if (item.title && !suggestionMatchesCandidateTitle(suggestion, item.title)) continue;
-      // Require full episodes / full movies (>= 10 min) so 2-minute TikTok memes, news clips, and shorts NEVER become frames!
-      if (typeof item.duration !== 'number' || item.duration < 600) continue;
+      if (targetYear && item.title) {
+        const yearInTitle = parseSingleReleaseYear(item.title);
+        if (yearInTitle && Math.abs(yearInTitle - targetYear) > 2) continue;
+      }
+      if (typeof item.duration !== 'number' || item.duration < 900) continue;
       const key = item.thumbnail_url.split('?')[0].toLowerCase();
       if (seen.has(key)) continue;
       seen.add(key);
@@ -1550,63 +2029,103 @@ export function isRealMediaImageUrl(url?: string): boolean {
   return !PLACEHOLDER_IMAGE_URL_RE.test(url);
 }
 
+let shikimoriChain: Promise<unknown> = Promise.resolve();
+let lastShikimoriRequestAt = 0;
+
+function scheduleShikimoriCall<T>(task: () => Promise<T>): Promise<T> {
+  const run = async (): Promise<T> => {
+    const now = Date.now();
+    const waitMs = Math.max(0, 180 - (now - lastShikimoriRequestAt));
+    if (waitMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
+    lastShikimoriRequestAt = Date.now();
+    return task();
+  };
+  const next = shikimoriChain.then(run, run);
+  shikimoriChain = next.catch(() => {});
+  return next;
+}
+
 async function fetchShikimoriFramesForAnime(
   suggestion: TitleSuggestionCard,
 ): Promise<{ poster?: string; frames: string[]; verifiedMedia?: boolean }> {
-  try {
-    const q = suggestion.originalTitle || suggestion.title;
-    const { response } = await safeFetch(
-      `https://shikimori.one/api/animes?search=${encodeURIComponent(q)}&limit=4`,
-      { timeoutMs: 3000 },
-    );
-    if (!response.ok) return { frames: [] };
-    const list = (await response.json()) as Array<{
-      id?: number;
-      name?: string;
-      russian?: string;
-      image?: { original?: string; preview?: string };
-    }>;
-    // Strictly verify the Shikimori entry actually matches the suggested title!
-    const match = list.find(
-      (entry) =>
-        entry.id &&
-        suggestionMatchesCandidateTitle(suggestion, `${entry.russian || ''} ${entry.name || ''}`),
-    );
-    if (!match?.id) return { frames: [] };
-    const rawPoster = match.image?.original || match.image?.preview;
-    const poster = rawPoster
-      ? rawPoster.startsWith('http')
-        ? rawPoster
-        : `https://shikimori.one${rawPoster}`
-      : undefined;
+  const queries = Array.from(
+    new Set(
+      [suggestion.originalTitle, suggestion.title]
+        .map((q) => (q || '').trim())
+        .filter((q) => q.length >= 2),
+    ),
+  );
+  const targetYear = parseSingleReleaseYear(suggestion.year);
 
-    const frames: string[] = [];
+  for (const q of queries) {
     try {
-      const { response: scrRes } = await safeFetch(
-        `https://shikimori.one/api/animes/${match.id}/screenshots`,
-        { timeoutMs: 2500 },
+      const { response } = await scheduleShikimoriCall(() =>
+        safeFetch(`https://shikimori.one/api/animes?search=${encodeURIComponent(q)}&limit=6`, {
+          timeoutMs: 3200,
+        }),
       );
-      if (scrRes.ok) {
-        const shots = (await scrRes.json()) as Array<{ original?: string; preview?: string }>;
-        for (const s of shots.slice(0, 3)) {
-          const raw = s.original || s.preview;
-          if (!raw) continue;
-          const url = raw.startsWith('http') ? raw : `https://shikimori.one${raw}`;
-          if (isRealMediaImageUrl(url)) frames.push(url);
-        }
-      }
-    } catch {
-      // Poster is still useful
-    }
+      if (!response.ok) continue;
+      const list = (await response.json()) as Array<{
+        id?: number;
+        name?: string;
+        russian?: string;
+        aired_on?: string;
+        image?: { original?: string; preview?: string };
+      }>;
+      const matching = list.filter(
+        (entry) =>
+          entry.id &&
+          suggestionMatchesCandidateTitle(suggestion, `${entry.russian || ''} ${entry.name || ''}`),
+      );
+      if (matching.length === 0) continue;
 
-    return {
-      poster: isRealMediaImageUrl(poster) ? poster : undefined,
-      frames,
-      verifiedMedia: true,
-    };
-  } catch {
-    return { frames: [] };
+      const match =
+        (targetYear
+          ? matching.find((entry) => {
+              const ay = parseSingleReleaseYear(entry.aired_on);
+              return ay !== null && Math.abs(ay - targetYear) <= 1;
+            })
+          : undefined) ?? matching[0];
+
+      const rawPoster = match.image?.original || match.image?.preview;
+      const poster = rawPoster
+        ? rawPoster.startsWith('http')
+          ? rawPoster
+          : `https://shikimori.one${rawPoster}`
+        : undefined;
+
+      const frames: string[] = [];
+      try {
+        const { response: scrRes } = await scheduleShikimoriCall(() =>
+          safeFetch(`https://shikimori.one/api/animes/${match.id}/screenshots`, {
+            timeoutMs: 2800,
+          }),
+        );
+        if (scrRes.ok) {
+          const shots = (await scrRes.json()) as Array<{ original?: string; preview?: string }>;
+          for (const s of shots.slice(0, 3)) {
+            const raw = s.original || s.preview;
+            if (!raw) continue;
+            const url = raw.startsWith('http') ? raw : `https://shikimori.one${raw}`;
+            if (isRealMediaImageUrl(url)) frames.push(url);
+          }
+        }
+      } catch {
+        // Poster is still useful
+      }
+
+      return {
+        poster: isRealMediaImageUrl(poster) ? poster : undefined,
+        frames,
+        verifiedMedia: true,
+      };
+    } catch {
+      // Try next query
+    }
   }
+  return { frames: [] };
 }
 
 export function isCandidateSuitableForSuggestionFrame(
@@ -1638,9 +2157,10 @@ export function isCandidateSuitableForSuggestionFrame(
 }
 
 /**
- * Enriches GigaChat's proposed Title Suggestion Cards (shown BEFORE videos) with verified stills/frames
- * and official posters in parallel from Shikimori (for anime), verified Wikipedia articles, long-form
- * Rutube episodes, and clean video candidates — rejecting news clips, TikTok memes, shorts, and black/junk frames.
+ * Enriches Title Suggestion Cards and Discovery Chat Cards with verified 16:9 cinema stills
+ * and official posters in parallel from IMDb/Cinemeta, Shikimori (for anime), TVmaze (for series),
+ * and scored Wikipedia lookups — eliminating unrelated Rutube uploads, wrong-sequel posters,
+ * and clickbait/meme thumbnails.
  */
 export async function enrichTitleSuggestionsWithMedia(
   suggestions: TitleSuggestionCard[],
@@ -1666,60 +2186,94 @@ export async function enrichTitleSuggestionsWithMedia(
       for (const cand of videoCandidates) {
         if (!isCandidateSuitableForSuggestionFrame(card, cand)) continue;
         pushUnique(candidateFrames, cand.thumbnail);
-        if (candidateFrames.length >= 3) break;
+        if (candidateFrames.length >= 2) break;
       }
 
-      // Check if card looks like anime even if GigaChat mislabeled it as series (e.g. "No Game No Life", "Япония" + "Аниме")
       const looksLikeAnime =
         card.contentType === 'anime' ||
         /(?:аниме|манг|дунхуа|anime)/i.test(`${card.description} ${card.matchReason || ''}`);
+      const isSeries = card.contentType === 'series' && !looksLikeAnime;
 
-      // 2. Fetch official verified posters & clean stills in parallel
-      const [animeMedia, wikiRu, rutubeFrames] = await Promise.all([
+      // 2. Fetch authoritative stills & posters in parallel (IMDb/Cinemeta + Shikimori/TVmaze + scored Wikipedia)
+      const [imdbMedia, animeMedia, tvmazeMedia, wikiRu] = await Promise.all([
+        fetchImdbAndCinemetaMedia(card),
         looksLikeAnime
           ? fetchShikimoriFramesForAnime(card)
           : Promise.resolve<{ poster?: string; frames: string[]; verifiedMedia?: boolean }>({
               frames: [],
             }),
+        isSeries
+          ? fetchTvmazeMediaForSeries(card)
+          : Promise.resolve<{ poster?: string; widescreenFrames: string[]; verifiedMedia?: boolean }>({
+              widescreenFrames: [],
+            }),
         fetchWikipediaImageForTitle(card, 'ru'),
-        candidateFrames.length < 3
-          ? fetchRutubeFramesForTitle(card, 3)
-          : Promise.resolve([]),
       ]);
 
-      let posterUrl = animeMedia.poster || wikiRu.poster;
-      let verifiedByEncyclopedia = Boolean(animeMedia.verifiedMedia || wikiRu.verifiedMedia);
-      if (!posterUrl && card.originalTitle) {
+      // For anime, require Shikimori, Wikipedia, or IMDb widescreen stills to confirm authenticity
+      // so a hallucinated anime with a generic English word (e.g. "Gentleman") never borrows an unrelated live-action poster.
+      const imdbTrustedForCard = looksLikeAnime
+        ? Boolean(animeMedia.verifiedMedia || wikiRu.verifiedMedia || imdbMedia.widescreenFrames.length > 0)
+        : Boolean(imdbMedia.verifiedMedia);
+
+      let posterUrl =
+        animeMedia.poster ||
+        (imdbTrustedForCard ? imdbMedia.poster : undefined) ||
+        tvmazeMedia.poster ||
+        wikiRu.poster;
+      let verifiedByDatabase = Boolean(
+        imdbTrustedForCard ||
+          animeMedia.verifiedMedia ||
+          tvmazeMedia.verifiedMedia ||
+          wikiRu.verifiedMedia,
+      );
+
+      if (!posterUrl && imdbMedia.widescreenFrames.length === 0 && card.originalTitle) {
         const wikiEn = await fetchWikipediaImageForTitle(card, 'en');
         if (wikiEn.poster) posterUrl = wikiEn.poster;
-        if (wikiEn.verifiedMedia) verifiedByEncyclopedia = true;
+        if (wikiEn.verifiedMedia) verifiedByDatabase = true;
       }
 
-      // Assemble final clean frames:
-      // Put verified official poster or Shikimori screenshots FIRST so solid-black intro frames from episodes never take slot 1/3!
+      // Assemble final verified frames: ALWAYS prioritize crisp 16:9 widescreen stills first
       const orderedFrames: string[] = [];
       seenFrameKeys.clear();
-      if (looksLikeAnime && animeMedia.frames.length > 0) {
+
+      if (looksLikeAnime) {
         for (const f of animeMedia.frames) pushUnique(orderedFrames, f);
+        if (imdbTrustedForCard) {
+          for (const f of imdbMedia.widescreenFrames) pushUnique(orderedFrames, f);
+        }
         if (posterUrl) pushUnique(orderedFrames, posterUrl);
       } else {
+        for (const f of imdbMedia.widescreenFrames) pushUnique(orderedFrames, f);
+        for (const f of tvmazeMedia.widescreenFrames) pushUnique(orderedFrames, f);
         if (posterUrl) pushUnique(orderedFrames, posterUrl);
         for (const f of candidateFrames) pushUnique(orderedFrames, f);
-        for (const f of rutubeFrames) pushUnique(orderedFrames, f);
+      }
+
+      // Strict last-resort fallback ONLY when every cinema/anime/wiki database had zero images
+      let rutubeFallbackUsed = false;
+      if (orderedFrames.length === 0) {
+        const strictRt = await fetchStrictRutubeFallbackFrames(card, 2);
+        for (const f of strictRt) pushUnique(orderedFrames, f);
+        rutubeFallbackUsed = strictRt.length > 0;
       }
 
       const description =
-        card.description && card.description !== 'Подходящий вариант по вашему запросу.'
+        card.description &&
+        card.description !== 'Подходящий вариант по вашему запросу.' &&
+        card.description !== 'Интересный вариант под ваш запрос.'
           ? card.description
           : wikiRu.description || card.description;
 
       const hasAnyRealEvidence =
-        verifiedByEncyclopedia || candidateFrames.length > 0 || rutubeFrames.length > 0;
+        verifiedByDatabase || candidateFrames.length > 0 || rutubeFallbackUsed;
 
       return {
         card: {
           ...card,
           contentType: looksLikeAnime ? ('anime' as const) : card.contentType,
+          year: card.year || (imdbTrustedForCard ? imdbMedia.verifiedYear : undefined),
           description,
           posterUrl: posterUrl || orderedFrames[0],
           frames: orderedFrames.slice(0, 3),
@@ -1729,7 +2283,7 @@ export async function enrichTitleSuggestionsWithMedia(
     }),
   );
 
-  // Drop hallucinated titles with zero real encyclopedia/video evidence when we already have >= 2 verified titles!
+  // Drop hallucinated titles with zero real database/video evidence when we already have >= 2 verified titles
   const verifiedOnly = enriched.filter((e) => e.verified).map((e) => e.card);
   if (verifiedOnly.length >= 2) {
     return verifiedOnly;

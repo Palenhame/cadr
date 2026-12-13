@@ -2521,7 +2521,15 @@ export async function searchVideosWithGigaChat(
       ? latestClarificationAnswer
       : deriveEffectiveClarifiedReconQuery(query, clarifications);
 
-  const recon = await reconEntity(reconQuery).catch(
+  const reconOptions = isExactSelectedTitle
+    ? {
+        expectedContentType: selectedTitle!.contentType,
+        originalTitle: selectedTitle!.originalTitle,
+        year: selectedTitle!.year,
+      }
+    : undefined;
+
+  const recon = await reconEntity(reconQuery, reconOptions).catch(
     (): EntityReconResult => ({ facts: [] }),
   );
   const reconFactsBlock =
@@ -2536,6 +2544,45 @@ export async function searchVideosWithGigaChat(
   const reconDossier = recon.dossierSummary
     ? sanitizeLineText(recon.dossierSummary, 520)
     : undefined;
+
+  // Build verified context dossier from the selected discovery/suggestion card so Stage 1 & Stage 3
+  // always know the exact plot, format, year, country, and original title (never confusing e.g. Pixar's «Вперёд» 2020 with anime!).
+  const selectedTitleContextLines = isExactSelectedTitle
+    ? [
+        `Выбранный тайтл: «${selectedTitle!.title}»${selectedTitle!.originalTitle ? ` / ${selectedTitle!.originalTitle}` : ''}`,
+        selectedTitle!.contentType
+          ? `Точный формат: ${mediaTypeLabel(selectedTitle!.contentType)} (${selectedTitle!.contentType})`
+          : '',
+        selectedTitle!.year ? `Год выхода: ${selectedTitle!.year}` : '',
+        selectedTitle!.country ? `Страна: ${selectedTitle!.country}` : '',
+        selectedTitle!.episodesInfo ? `Хронометраж / серии: ${selectedTitle!.episodesInfo}` : '',
+        selectedTitle!.description
+          ? `Описание сюжета: ${sanitizeLineText(selectedTitle!.description, 320)}`
+          : '',
+        selectedTitle!.matchReason
+          ? `Контекст выбора: ${sanitizeLineText(selectedTitle!.matchReason, 150)}`
+          : '',
+      ].filter(Boolean)
+    : [];
+  const selectedTitleContextBlock =
+    selectedTitleContextLines.length > 0 ? selectedTitleContextLines.join('\n') : '';
+
+  const isSelectedNonAnime = Boolean(
+    isExactSelectedTitle &&
+      selectedTitle?.contentType &&
+      selectedTitle.contentType !== 'anime',
+  );
+  const isSelectedWesternCartoon = Boolean(
+    selectedTitle?.contentType === 'cartoon' &&
+      selectedTitle.country &&
+      !/(?:япони|китай|коре|japan|china|korea)/i.test(selectedTitle.country),
+  );
+  const isSelectedCartoonFeatureFilm = Boolean(
+    selectedTitle?.contentType === 'cartoon' &&
+      (!selectedTitle.episodesInfo ||
+        /полнометраж|мин\b|фильм/i.test(selectedTitle.episodesInfo) ||
+        !/(?:сери[йяи]|сезон)/i.test(selectedTitle.episodesInfo)),
+  );
 
   if (!isMockedRun) {
     console.info(
@@ -2595,22 +2642,34 @@ export async function searchVideosWithGigaChat(
       : '';
 
   const todayIso = new Date().toISOString().slice(0, 10);
+  const allowReconAnimeHint = !isSelectedNonAnime;
+  const effectiveReconTypeHint =
+    !allowReconAnimeHint && recon.inferredTypeHint === 'anime'
+      ? undefined
+      : recon.inferredTypeHint;
+  const effectiveReconReleaseHint =
+    !allowReconAnimeHint && recon.releaseHint?.sourceLabel === 'Shikimori'
+      ? undefined
+      : recon.releaseHint;
   const latestReconBlock = [
     `Текущая дата: ${todayIso}`,
-    recon.resolvedTitles && recon.resolvedTitles.length > 0
+    selectedTitleContextBlock
+      ? `\nПРОВЕРЕННЫЙ КОНТЕКСТ ВЫБРАННОГО ПОЛЬЗОВАТЕЛЕМ ПРОИЗВЕДЕНИЯ (ВЫСШИЙ ПРИОРИТЕТ):\n${selectedTitleContextBlock}`
+      : '',
+    recon.resolvedTitles && recon.resolvedTitles.length > 0 && allowReconAnimeHint
       ? `Вероятные официальные названия из интернета: ${recon.resolvedTitles.slice(0, 5).join(', ')}`
       : '',
-    recon.inferredTypeHint
-      ? `Предварительный сигнал поисковика по энциклопедиям: ${mediaTypeLabel(recon.inferredTypeHint)} (${recon.inferredTypeHint})`
+    effectiveReconTypeHint
+      ? `Предварительный сигнал поисковика по энциклопедиям: ${mediaTypeLabel(effectiveReconTypeHint)} (${effectiveReconTypeHint})`
       : '',
-    recon.releaseHint?.note
-      ? `Статус выхода по данным ${recon.releaseHint.sourceLabel || 'баз данных'}: ${recon.releaseHint.note}`
+    effectiveReconReleaseHint?.note
+      ? `Статус выхода по данным ${effectiveReconReleaseHint.sourceLabel || 'баз данных'}: ${effectiveReconReleaseHint.note}`
       : '',
     reconDossier
       ? `\nДосье из Википедии (точная справка о произведении):\n${reconDossier}`
       : '',
     reconFactsBlock
-      ? `\nФакты из поисковика (Shikimori / Википедия / Кинопоиск / базы кино):\n${reconFactsBlock}`
+      ? `\nФакты из поисковика (Википедия / Кинопоиск / базы кино):\n${reconFactsBlock}`
       : '',
   ]
     .filter(Boolean)
@@ -2688,12 +2747,20 @@ export async function searchVideosWithGigaChat(
           '   - Задай короткий уточняющий вопрос в "clarification".',
           isLockedTitleChoice
             ? [
-                `РЕЖИМ ТОЧНОГО ВЫБОРА ТАЙТЛА (ВЫСШИЙ ПРИОРИТЕТ): пользователь УЖЕ выбрал конкретное произведение «${lockedTitleLabel}»${selectedTitle?.originalTitle ? ` (${selectedTitle.originalTitle})` : ''}${selectedTitle?.year ? `, ${selectedTitle.year}` : ''}${selectedTitle?.contentType ? `, формат: ${mediaTypeLabel(selectedTitle.contentType)} (${selectedTitle.contentType})` : ''}.`,
+                `РЕЖИМ ТОЧНОГО ВЫБОРА ТАЙТЛА (ВЫСШИЙ ПРИОРИТЕТ): пользователь УЖЕ выбрал конкретное произведение «${lockedTitleLabel}»${selectedTitle?.originalTitle ? ` (${selectedTitle.originalTitle})` : ''}${selectedTitle?.year ? `, ${selectedTitle.year}` : ''}${selectedTitle?.country ? `, ${selectedTitle.country}` : ''}${selectedTitle?.contentType ? `, формат: ${mediaTypeLabel(selectedTitle.contentType)} (${selectedTitle.contentType})` : ''}${selectedTitle?.episodesInfo ? `, ${selectedTitle.episodesInfo}` : ''}.`,
+                selectedTitle?.description
+                  ? `   - Сюжет выбранного тайтла: ${sanitizeLineText(selectedTitle.description, 260)}.`
+                  : '',
+                '   - СТРОГО сохраняй указанный формат "contentType" и НИКОГДА не подменяй это произведение другим созвучным тайтлом (например, мультфильм Pixar «Вперёд» 2020 НЕЛЬЗЯ подменять аниме со словом «Вперёд»!).',
                 '   - НЕ предлагай другие похожие произведения и НЕ задавай уточняющий вопрос!',
                 '   - ОБЯЗАТЕЛЬНО верни "isBroadQuery": false, "titleSuggestions": [], "didYouMean": [], "clarification": null.',
-                '   - В "canonicalTitle" укажи точное официальное русское название именно этого произведения (включая российское прокатное название с двоеточием, если оно есть, например «Киберкраш: Влюбиться в твою улыбку»), в "originalTitle" — точное оригинальное/английское название (например «Falling Into Your Smile»).',
-                '   - Сосредоточь ВСЕ 6 "searchQueries" и 4 "webQueries" исключительно на поиске серий, полных сезонов и плейлистов именно ЭТОГО произведения (русское название, короткое подназвание, «все серии», «1 серия», оригинальное английское название).',
-              ].join('\n')
+                '   - В "canonicalTitle" укажи точное официальное русское название именно этого произведения, в "originalTitle" — точное оригинальное/английское название.',
+                isSelectedCartoonFeatureFilm || selectedTitle?.contentType === 'movie'
+                  ? '   - Это ПОЛНОМЕТРАЖНОЕ произведение: сосредоточь ВСЕ "searchQueries" и "webQueries" на поиске полного фильма/мультфильма (с указанием слова мультфильм/фильм, года выхода и оригинального названия), а НЕ на запросах «все серии» или «1 серия».'
+                  : '   - Сосредоточь ВСЕ 6 "searchQueries" и 4 "webQueries" исключительно на поиске серий, полных сезонов и плейлистов именно ЭТОГО произведения (русское название, короткое подназвание, «все серии», «1 серия», оригинальное английское название).',
+              ]
+                .filter(Boolean)
+                .join('\n')
             : '4. ДАЖЕ ДЛЯ КОНКРЕТНОГО НАЗВАНИЯ верни 1–3 карточки в "titleSuggestions" (само произведение + если есть альтернативная экранизация или близкий сиквел), чтобы пользователь увидел краткое описание и кадры ПЕРЕД видео.',
           '5. ТОЧНАЯ КЛАССИФИКАЦИЯ ФОРМАТА:',
           '   - ДОРАМА / ЛАКОРН / K-DRAMA / C-DRAMA с живыми актёрами — ВСЕГДА "contentType": "series" (НИКОГДА не "movie"!).',
@@ -2739,20 +2806,29 @@ export async function searchVideosWithGigaChat(
       if (!intent.releaseYear && selectedTitle.year) {
         intent.releaseYear = selectedTitle.year;
       }
+      // Never let a short/common selected title (e.g. «Вперёд») get overwritten by an unrelated title
+      if (
+        selectedTitle.title &&
+        normalizeTitleKey(intent.canonicalTitle) !== normalizeTitleKey(selectedTitle.title) &&
+        !normalizeTitleKey(intent.canonicalTitle).includes(normalizeTitleKey(selectedTitle.title))
+      ) {
+        intent.canonicalTitle = sanitizeCanonicalTitle(selectedTitle.title);
+      }
     }
   }
 
   // Anime Recon Safeguard: if live Shikimori/Wikipedia recon confirmed this work is an ANIME
   // (e.g. "Соло левелинг 2 сезон" -> "Поднятие уровня в одиночку") and the user did NOT ask for
-  // a live-action dorama/movie/series, prevent GigaChat from misclassifying it as "series" (which blocks anime platforms!).
-  const userAskedLiveAction =
-    /(?:дорам|dorama|kdrama|cdrama|лакорн|с\s+живыми\s+акт|игровой\s+сериал|фильм\s+с\s+акт)/i.test(
+  // a live-action dorama/movie/series/cartoon (nor selected a non-anime title card), prevent
+  // GigaChat from misclassifying it as "series" (which blocks anime platforms!).
+  const userAskedNonAnime =
+    /(?:дорам|dorama|kdrama|cdrama|лакорн|с\s+живыми\s+акт|игровой\s+сериал|фильм\s+с\s+акт|мультфильм|мультсериал|мультик|pixar|disney|dreamworks)/i.test(
       `${query} ${latestClarificationAnswer}`,
     ) ||
-    selectedTitle?.contentType === 'series' ||
-    selectedTitle?.contentType === 'movie';
+    isSelectedNonAnime;
   if (
-    !userAskedLiveAction &&
+    !userAskedNonAnime &&
+    !isExactSelectedTitle &&
     recon.inferredTypeHint === 'anime' &&
     intent.contentType !== 'anime' &&
     scope !== 'movies' &&
@@ -2977,25 +3053,84 @@ export async function searchVideosWithGigaChat(
 
   if (explicitClarificationType) {
     intent.contentType = explicitClarificationType;
+  } else if (isExactSelectedTitle && selectedTitle?.contentType) {
+    intent.contentType = selectedTitle.contentType;
   } else if (/(?:дорам[аыуе]?|лакорн|kdrama|cdrama|dorama)/i.test(clarifiedQueryContext)) {
     intent.contentType = 'series';
   } else if (
-    recon.inferredTypeHint &&
+    effectiveReconTypeHint &&
     scope !== 'movies' &&
     scope !== 'anime' &&
     !/(?:^|[^a-zа-я0-9])фильм(?=$|[^a-zа-я0-9])/i.test(query)
   ) {
     if (
-      (recon.inferredTypeHint === 'series' || recon.inferredTypeHint === 'anime') &&
+      (effectiveReconTypeHint === 'series' || effectiveReconTypeHint === 'anime') &&
       intent.contentType === 'movie'
     ) {
-      intent.contentType = recon.inferredTypeHint;
+      intent.contentType = effectiveReconTypeHint;
     }
   }
 
-  // Safeguard 4: Guarantee rich, clean, year-free & colon-split query coverage (up to 6 queries)
-  // so VK Video and Rutube return playlists & episodes even when the user typed a wrong year or compound colon title.
-  if (
+  const isFeatureCartoon = Boolean(
+    intent.contentType === 'cartoon' &&
+      (isSelectedCartoonFeatureFilm ||
+        (!/(?:мультсериал|сериал|сезон|\d+\s*сери)/i.test(
+          `${query} ${intent.seasonsInfo ?? ''} ${selectedTitle?.episodesInfo ?? ''}`,
+        ) &&
+          /(?:полнометраж|мультфильм|pixar|disney|dreamworks)/i.test(
+            `${query} ${selectedTitle?.description ?? ''} ${selectedTitle?.episodesInfo ?? ''} ${reconDossier ?? ''}`,
+          ))),
+  );
+
+  // Safeguard 4: Guarantee rich, clean query coverage (up to 6 queries)
+  // - For feature cartoons & movies with a selected title: include disambiguating format/year/originalTitle queries
+  //   (e.g. «Вперёд мультфильм 2020», «Вперёд Onward», «Onward 2020») instead of «все серии»!
+  // - For episodic series/anime/cartoon series: include clean year-free & colon-split episode/playlist queries.
+  if (!intent.isBroadQuery && (isFeatureCartoon || (isExactSelectedTitle && intent.contentType === 'movie'))) {
+    const cleanCanonical = stripYearClutter(intent.canonicalTitle) || intent.canonicalTitle;
+    const cleanOriginal = intent.originalTitle
+      ? stripYearClutter(intent.originalTitle) || intent.originalTitle
+      : undefined;
+    const singleYear = (intent.releaseYear || selectedTitle?.year || '').match(/\b((?:19|20)\d{2})\b/)?.[1];
+    const formatWord = intent.contentType === 'cartoon' ? 'мультфильм' : 'фильм';
+
+    const prioritizedFilm = [
+      `${cleanCanonical} ${formatWord}${singleYear ? ` ${singleYear}` : ''}`,
+      `${cleanCanonical} ${formatWord}`,
+      ...(cleanOriginal ? [`${cleanCanonical} ${cleanOriginal}`, `${cleanOriginal}${singleYear ? ` ${singleYear}` : ''}`] : []),
+      ...(singleYear ? [`${cleanCanonical} ${singleYear}`] : []),
+      cleanCanonical,
+    ];
+    const mergedQueries: string[] = [];
+    const seenQueryKeys = new Set<string>();
+    for (const q of [...prioritizedFilm, ...intent.searchQueries]) {
+      const trimmed = q.trim();
+      const key = normalizeTitleKey(trimmed);
+      if (!trimmed || !key || seenQueryKeys.has(key)) continue;
+      // Drop accidental episodic queries for a feature film cartoon
+      if (isFeatureCartoon && /(?:все\s+серии|1\s+серия|сезон)/i.test(trimmed)) continue;
+      seenQueryKeys.add(key);
+      mergedQueries.push(trimmed);
+      if (mergedQueries.length >= 6) break;
+    }
+    intent.searchQueries = mergedQueries;
+
+    const mergedWeb: string[] = [];
+    const seenWebKeys = new Set<string>();
+    for (const wq of [
+      `${cleanCanonical} ${formatWord}${singleYear ? ` ${singleYear}` : ''} смотреть онлайн`,
+      ...(cleanOriginal ? [`${cleanCanonical} ${cleanOriginal} ${formatWord}`] : []),
+      ...intent.webQueries,
+    ]) {
+      const trimmed = wq.trim();
+      const key = normalizeTitleKey(trimmed);
+      if (!trimmed || !key || seenWebKeys.has(key)) continue;
+      seenWebKeys.add(key);
+      mergedWeb.push(trimmed);
+      if (mergedWeb.length >= 4) break;
+    }
+    intent.webQueries = mergedWeb;
+  } else if (
     !intent.isBroadQuery &&
     (intent.contentType === 'series' ||
       intent.contentType === 'anime' ||
@@ -3397,7 +3532,7 @@ export async function searchVideosWithGigaChat(
     for (const w of topDirectWeb) pushCandidate(w);
     for (const v of topVk) pushCandidate(v);
     for (const r of topRutube) pushCandidate(r);
-    if (intent.contentType === 'cartoon') {
+    if (intent.contentType === 'cartoon' && !isSelectedWesternCartoon && !isFeatureCartoon) {
       for (const a of topAnime) pushCandidate(a);
     }
     for (const o of topOther) pushCandidate(o);
@@ -3407,7 +3542,9 @@ export async function searchVideosWithGigaChat(
     for (const p of topPlaylists) pushCandidate(p);
     for (const w of topDirectWeb) pushCandidate(w);
     for (const o of topOther) pushCandidate(o);
-    for (const a of topAnime) pushCandidate(a);
+    if (!isSelectedNonAnime) {
+      for (const a of topAnime) pushCandidate(a);
+    }
   }
 
   // Fallback refinement if very few clean candidates found (< 4)
@@ -3512,15 +3649,21 @@ export async function searchVideosWithGigaChat(
         ? intent.canonicalTitle
         : undefined;
 
+    const safeReconLinks = (recon.referenceLinks ?? []).filter(
+      (link) => intent.contentType === 'anime' || link.source !== 'Shikimori',
+    );
     const resolvedRefLinks: SearchReferenceLink[] | undefined =
-      recon.referenceLinks && recon.referenceLinks.length > 0
-        ? recon.referenceLinks
+      safeReconLinks.length > 0 ? safeReconLinks : undefined;
+    const safeReconReleaseHint =
+      recon.releaseHint &&
+      (intent.contentType === 'anime' || recon.releaseHint.sourceLabel !== 'Shikimori')
+        ? recon.releaseHint
         : undefined;
     const resolvedReleaseStatus: ReleaseStatus | undefined = !intent.isBroadQuery
-      ? recon.releaseHint?.status || intent.releaseStatus
+      ? safeReconReleaseHint?.status || intent.releaseStatus
       : undefined;
     const resolvedReleaseNote: string | undefined = !intent.isBroadQuery
-      ? recon.releaseHint?.note || intent.releaseStatusNote
+      ? safeReconReleaseHint?.note || intent.releaseStatusNote
       : undefined;
 
     return {
@@ -3648,6 +3791,9 @@ export async function searchVideosWithGigaChat(
               intent.isBroadQuery && suggestedTitlesSummary
                 ? `Подобранные подходящие тайтлы: ${suggestedTitlesSummary}`
                 : `Точное название: ${intent.canonicalTitle}${intent.originalTitle ? ` / ${intent.originalTitle}` : ''}${metaSuffix ? ` (${metaSuffix})` : ''}`,
+              selectedTitleContextBlock
+                ? `ПРОВЕРЕННЫЙ КОНТЕКСТ ВЫБРАННОГО ТАЙТЛА (строго отбирай ТОЛЬКО это произведение и отсеивай созвучные чужие тайтлы/аниме!):\n${selectedTitleContextBlock}`
+                : '',
               reconDossier ? `Проверенное досье (что именно мы ищем): ${reconDossier}` : '',
               intent.mustHave ? `Критерий «подходит»: ${intent.mustHave}` : '',
               intent.exclude ? `Критерий «НЕ подходит (отсеять)»: ${intent.exclude}` : '',
@@ -3765,11 +3911,16 @@ export async function searchVideosWithGigaChat(
       typeof r.episodesTotal === 'number' &&
       r.episodesTotal > r.episodesAired,
   );
+  const safeFinalReconReleaseHint =
+    recon.releaseHint &&
+    (intent.contentType === 'anime' || recon.releaseHint.sourceLabel !== 'Shikimori')
+      ? recon.releaseHint
+      : undefined;
   let finalReleaseStatus: ReleaseStatus | undefined = !intent.isBroadQuery
-    ? recon.releaseHint?.status || intent.releaseStatus
+    ? safeFinalReconReleaseHint?.status || intent.releaseStatus
     : undefined;
   let finalReleaseNote: string | undefined = !intent.isBroadQuery
-    ? recon.releaseHint?.note || intent.releaseStatusNote
+    ? safeFinalReconReleaseHint?.note || intent.releaseStatusNote
     : undefined;
 
   if (!intent.isBroadQuery && ongoingResult) {
@@ -3777,10 +3928,11 @@ export async function searchVideosWithGigaChat(
     finalReleaseNote = `«${ongoingResult.title}» выходит не полностью (онгоинг): сейчас доступно ${ongoingResult.episodesAired} из ${ongoingResult.episodesTotal} серий.`;
   }
 
+  const safeFinalRefLinks = (recon.referenceLinks ?? []).filter(
+    (link) => intent.contentType === 'anime' || link.source !== 'Shikimori',
+  );
   const finalReferenceLinks: SearchReferenceLink[] | undefined =
-    recon.referenceLinks && recon.referenceLinks.length > 0
-      ? recon.referenceLinks
-      : undefined;
+    safeFinalRefLinks.length > 0 ? safeFinalRefLinks : undefined;
 
   const deepAnalysis: DeepSearchAnalysis = {
     contentType: intent.contentType,
@@ -3831,13 +3983,19 @@ export async function searchVideosWithGigaChat(
 export async function searchVideosWithGigaChatFast(
   query: string,
   scope: SearchScope,
-  options: Pick<GigaChatDeepSearchOptions, 'depth' | 'excludeUrls' | 'onProgress' | 'deps'> = {},
+  options: Pick<
+    GigaChatDeepSearchOptions,
+    'depth' | 'excludeUrls' | 'selectedTitle' | 'onProgress' | 'deps'
+  > = {},
 ): Promise<SearchResponse> {
   const callChat = options.deps?.callChat ?? callGigaChatCompletion;
   const collectCandidates =
     options.deps?.collectCandidates ?? collectRawCandidatesForDeepSearch;
   const emit = options.onProgress ?? (() => {});
   const depth = Math.max(1, Math.min(5, options.depth ?? 1));
+  const selectedTitle = options.selectedTitle?.title?.trim()
+    ? options.selectedTitle
+    : undefined;
   const excludeSet = new Set<string>(
     (options.excludeUrls ?? []).map((u) => normalizeUrlKey(u)),
   );
@@ -3856,6 +4014,17 @@ export async function searchVideosWithGigaChatFast(
   let usedModel = 'GigaChat-2';
 
   let intent = parseGigaChatIntent('', query, scope);
+  const selectedContextLine = selectedTitle
+    ? [
+        `Выбранный тайтл: «${selectedTitle.title}»${selectedTitle.originalTitle ? ` (${selectedTitle.originalTitle})` : ''}`,
+        selectedTitle.contentType ? `формат: ${selectedTitle.contentType}` : '',
+        selectedTitle.year ? `год: ${selectedTitle.year}` : '',
+        selectedTitle.country ? `страна: ${selectedTitle.country}` : '',
+        selectedTitle.description ? `сюжет: ${sanitizeLineText(selectedTitle.description, 180)}` : '',
+      ]
+        .filter(Boolean)
+        .join(', ')
+    : '';
   try {
     const res = await callChat({
       model: 'GigaChat-2',
@@ -3868,12 +4037,14 @@ export async function searchVideosWithGigaChatFast(
           content: [
             'Ты быстрый помощник видеопоиска «Кадр». Верни СТРОГО валидный JSON без пояснений и markdown:',
             '{"contentType":"movie|series|anime|cartoon|video|music","canonicalTitle":"точное русское название","originalTitle":"английское/оригинальное название или пустая строка","searchQueries":["до 3 чистых запросов без лишнего года"]}',
-            'Правила: аниме/манхва («Соло левелинг» -> «Поднятие уровня в одиночку» / «Solo Leveling», «Монолог фармацевта») — ВСЕГДА "anime"; дорамы — ВСЕГДА "series"; не используй двойные кавычки внутри строк.',
+            'Правила: аниме/манхва («Соло левелинг» -> «Поднятие уровня в одиночку» / «Solo Leveling», «Монолог фармацевта») — ВСЕГДА "anime"; дорамы — ВСЕГДА "series"; если передан выбранный тайтл, строго сохраняй его формат и название; не используй двойные кавычки внутри строк.',
           ].join('\n'),
         },
         {
           role: 'user',
-          content: `Категория: ${scope}. Запрос: ${query}`,
+          content: selectedContextLine
+            ? `Категория: ${scope}. Запрос: ${query}. ${selectedContextLine}`
+            : `Категория: ${scope}. Запрос: ${query}`,
         },
       ],
     });
@@ -3886,6 +4057,21 @@ export async function searchVideosWithGigaChatFast(
     console.warn('[GigaChat Fast] Stage 1 fallback to heuristic:', err);
   }
 
+  if (selectedTitle) {
+    if (selectedTitle.contentType) {
+      intent.contentType = selectedTitle.contentType;
+    }
+    if (selectedTitle.title) {
+      intent.canonicalTitle = sanitizeCanonicalTitle(selectedTitle.title);
+    }
+    if (!intent.originalTitle && selectedTitle.originalTitle) {
+      intent.originalTitle = sanitizeCanonicalTitle(selectedTitle.originalTitle);
+    }
+    if (!intent.releaseYear && selectedTitle.year) {
+      intent.releaseYear = selectedTitle.year;
+    }
+  }
+
   const fastQueries: string[] = [];
   const seenFastQ = new Set<string>();
   const pushFastQ = (q?: string) => {
@@ -3896,6 +4082,10 @@ export async function searchVideosWithGigaChatFast(
     seenFastQ.add(key);
     fastQueries.push(clean);
   };
+  if (selectedTitle?.contentType === 'cartoon') {
+    const yearTag = selectedTitle.year?.match(/\b((?:19|20)\d{2})\b/)?.[1];
+    pushFastQ(`${intent.canonicalTitle} мультфильм${yearTag ? ` ${yearTag}` : ''}`);
+  }
   pushFastQ(intent.canonicalTitle);
   for (const sq of intent.searchQueries) {
     pushFastQ(sq);

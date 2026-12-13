@@ -1,5 +1,6 @@
 import {
   Component,
+  type ChangeEvent,
   type ErrorInfo,
   type KeyboardEvent as ReactKeyboardEvent,
   type PointerEvent as ReactPointerEvent,
@@ -12,14 +13,14 @@ import {
   useState,
 } from 'react';
 import {
-  Check,
   ChevronLeft,
-  ChevronRight,
   FastForward,
   Loader2,
+  Lock,
   Maximize,
   Minimize,
   MonitorPlay,
+  Moon,
   Pause,
   PictureInPicture2,
   Play,
@@ -27,14 +28,16 @@ import {
   RotateCw,
   Settings,
   SkipForward,
+  Subtitles,
+  Unlock,
   Volume1,
   Volume2,
   VolumeX,
+  X,
 } from 'lucide-react';
-import type { PreviewQualityOption } from '../shared/types';
+import type { PreviewQualityOption, PreviewSkipSegments } from '../shared/types';
 import {
   advanceTapSeek,
-  CINEMA_PLAYBACK_SPEEDS,
   clampPlaybackTime,
   classifyTapZone,
   computeBufferedPercent,
@@ -50,6 +53,29 @@ import {
   stepPlaybackSpeed,
   type TapSeekState,
 } from '../shared/cinemaPlayer';
+import {
+  AUTOPLAY_NEXT_COUNTDOWN_SECONDS,
+  AUTOPLAY_NEXT_STORAGE_KEY,
+  clampPreviewCardPercent,
+  computeSleepFadeMultiplier,
+  decodeSubtitleBuffer,
+  findActiveSubtitleCues,
+  findSkipMarkerAtTime,
+  formatSleepCountdown,
+  getSkipTimelineMarkers,
+  parseAutoPlayPreference,
+  parseSubtitleText,
+  resolveActiveSkipAction,
+  resolvePiPMode,
+  selectLightweightPreviewSource,
+  shouldStartAutoNextCountdown,
+  type PiPModeStrategy,
+  type SleepTimerPreset,
+  type SubtitleCue,
+  type SubtitleFontSize,
+} from '../shared/playerEnhancements';
+import { TimelineThumbnailExtractor } from '../lib/timelineThumbnails';
+import { PlayerSettingsPopover, type PlayerSettingsTab } from './PlayerSettingsPopover';
 
 export interface NextEpisodePromptConfig {
   number: number;
@@ -62,11 +88,16 @@ export interface CinemaVideoPlayerProps {
   videoRef: RefObject<HTMLVideoElement | null>;
   fullscreenTargetRef?: RefObject<HTMLDivElement | null>;
   src?: string;
+  previewMediaUrl?: string;
+  previewMediaKind?: 'mp4' | 'hls';
   poster?: string;
   autoPlay?: boolean;
   title: string;
   subtitle?: string;
+  mediaArtist?: string;
   durationHint?: number;
+  skipSegments?: PreviewSkipSegments;
+  isEpisodic?: boolean;
   playbackSpeed: number;
   onPlaybackSpeedChange: (speed: number) => void;
   qualities?: PreviewQualityOption[];
@@ -102,11 +133,9 @@ export interface CinemaVideoPlayerProps {
   onSeekAction?: (newSeconds: number, durationSeconds: number) => void;
 }
 
-type SettingsTab = 'main' | 'speed' | 'quality';
-
 interface CenterFeedback {
   id: number;
-  kind: 'play' | 'pause' | 'volume' | 'speed';
+  kind: 'play' | 'pause' | 'volume' | 'speed' | 'info';
   label: string;
 }
 
@@ -116,15 +145,28 @@ interface RippleFeedback {
   seconds: number;
 }
 
+interface WebKitVideoElement extends HTMLVideoElement {
+  webkitEnterFullscreen?: () => void;
+  webkitSupportsPresentationMode?: (mode: 'inline' | 'fullscreen' | 'picture-in-picture') => boolean;
+  webkitSetPresentationMode?: (mode: 'inline' | 'fullscreen' | 'picture-in-picture') => void;
+  webkitPresentationMode?: 'inline' | 'fullscreen' | 'picture-in-picture';
+  autoPictureInPicture?: boolean;
+}
+
 export function CinemaVideoPlayer({
   videoRef,
   fullscreenTargetRef,
   src,
+  previewMediaUrl,
+  previewMediaKind = 'mp4',
   poster,
   autoPlay = false,
   title,
   subtitle,
+  mediaArtist,
   durationHint = 0,
+  skipSegments,
+  isEpisodic = false,
   playbackSpeed,
   onPlaybackSpeedChange,
   qualities,
@@ -161,11 +203,15 @@ export function CinemaVideoPlayer({
 }: CinemaVideoPlayerProps) {
   const internalStageRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLDivElement | null>(null);
+  const subtitleInputRef = useRef<HTMLInputElement | null>(null);
+  const thumbnailExtractorRef = useRef<TimelineThumbnailExtractor | null>(null);
   const hideControlsTimerRef = useRef<number | null>(null);
+  const lockHintTimerRef = useRef<number | null>(null);
   const singleTapTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const rippleTimerRef = useRef<number | null>(null);
   const centerFeedbackTimerRef = useRef<number | null>(null);
+  const sleepSavedVolumeRef = useRef<number | null>(null);
   const tapSeekStateRef = useRef<TapSeekState>({
     side: null,
     accumulatedSeconds: 0,
@@ -187,19 +233,59 @@ export function CinemaVideoPlayer({
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [isPipSupported, setIsPipSupported] = useState(false);
+  const [pipStrategy, setPipStrategy] = useState<PiPModeStrategy>('unsupported');
   const [isPipActive, setIsPipActive] = useState(false);
   const [fitMode, setFitMode] = useState<PlayerFitMode>('contain');
 
   const [controlsVisible, setControlsVisible] = useState(true);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('main');
+  const [settingsTab, setSettingsTab] = useState<PlayerSettingsTab>('main');
   const [isScrubbing, setIsScrubbing] = useState(false);
   const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [hoverScrub, setHoverScrub] = useState<{ ratio: number; time: number } | null>(null);
+  const [scrubPreviewFrame, setScrubPreviewFrame] = useState<{
+    bucketIndex: number;
+    dataUrl: string | null;
+    isApproximate: boolean;
+  } | null>(null);
+  const [trackWidthPx, setTrackWidthPx] = useState(0);
   const [isSpeedBoosted, setIsSpeedBoosted] = useState(false);
   const [ripple, setRipple] = useState<RippleFeedback | null>(null);
   const [centerFeedback, setCenterFeedback] = useState<CenterFeedback | null>(null);
+
+  // Screen lock state
+  const [isLocked, setIsLocked] = useState(false);
+  const [lockButtonVisible, setLockButtonVisible] = useState(false);
+
+  // Skip opening dismissal (for non-exact +85s quick button)
+  const [quickSkipDismissed, setQuickSkipDismissed] = useState(false);
+
+  // Sleep timer state
+  const [sleepPreset, setSleepPreset] = useState<SleepTimerPreset>('off');
+  const [sleepRemainingSec, setSleepRemainingSec] = useState<number | null>(null);
+  const [sleepTriggeredBanner, setSleepTriggeredBanner] = useState(false);
+
+  // Auto-play next episode with 5-second countdown
+  const [autoPlayNext, setAutoPlayNext] = useState<boolean>(() => {
+    try {
+      return parseAutoPlayPreference(window.localStorage.getItem(AUTOPLAY_NEXT_STORAGE_KEY));
+    } catch {
+      return true;
+    }
+  });
+  const [autoNextCountdownSec, setAutoNextCountdownSec] = useState<number | null>(null);
+  const autoNextActionRef = useRef<(() => void) | undefined>(undefined);
+  autoNextActionRef.current = nextEpisodePrompt?.onPlay ?? onNextEpisode;
+
+  // External subtitles state (.srt / .vtt)
+  const [subtitleCues, setSubtitleCues] = useState<SubtitleCue[]>([]);
+  const [subtitleFileName, setSubtitleFileName] = useState<string | null>(null);
+  const [subtitlesEnabled, setSubtitlesEnabled] = useState(true);
+  const [subtitleOffsetSec, setSubtitleOffsetSec] = useState(0);
+  const [subtitleFontSize, setSubtitleFontSize] = useState<SubtitleFontSize>('md');
+  const [subtitleError, setSubtitleError] = useState<string | null>(null);
+
+  const isPipSupported = pipStrategy !== 'unsupported';
 
   useEffect(() => {
     if (durationHint > 0 && duration === 0) {
@@ -208,23 +294,115 @@ export function CinemaVideoPlayer({
   }, [durationHint, duration]);
 
   // Reset transient playback UI whenever source changes so stale state never leaks
+  const sourceIdentity = previewMediaUrl || src || '';
   useEffect(() => {
     setBufferedPercent(0);
     setIsScrubbing(false);
     setScrubTime(null);
+    setHoverScrub(null);
+    setScrubPreviewFrame(null);
     setIsSpeedBoosted(false);
     setRipple(null);
     setSettingsOpen(false);
     setSettingsTab('main');
-  }, [src]);
+    setQuickSkipDismissed(false);
+    setSleepTriggeredBanner(false);
+    setAutoNextCountdownSec(null);
+  }, [sourceIdentity]);
 
+  // Configure iOS/Android PiP attributes & detect best cross-platform PiP capability
   useEffect(() => {
-    setIsPipSupported(
+    const el = videoRef.current as WebKitVideoElement | null;
+    if (el) {
+      el.disablePictureInPicture = false;
+      el.setAttribute('playsinline', '');
+      el.setAttribute('webkit-playsinline', 'true');
+      el.setAttribute('x-webkit-airplay', 'allow');
+      el.setAttribute('autopictureinpicture', '');
+      try {
+        el.autoPictureInPicture = true;
+      } catch {
+        // Ignore read-only autoPictureInPicture in older browsers
+      }
+    }
+
+    const ua = typeof navigator !== 'undefined' ? navigator.userAgent || '' : '';
+    const isIOS =
+      /iPad|iPhone|iPod/i.test(ua) ||
+      (typeof navigator !== 'undefined' &&
+        navigator.platform === 'MacIntel' &&
+        navigator.maxTouchPoints > 1);
+
+    const hasStandardPiP = Boolean(
       typeof document !== 'undefined' &&
         'pictureInPictureEnabled' in document &&
-        Boolean(document.pictureInPictureEnabled),
+        document.pictureInPictureEnabled &&
+        typeof el?.requestPictureInPicture === 'function',
     );
-  }, []);
+    const hasWebkitPiP = Boolean(
+      typeof el?.webkitSupportsPresentationMode === 'function' &&
+        el.webkitSupportsPresentationMode('picture-in-picture') &&
+        typeof el?.webkitSetPresentationMode === 'function',
+    );
+    const hasWebkitFullscreen = Boolean(typeof el?.webkitEnterFullscreen === 'function');
+
+    setPipStrategy(
+      resolvePiPMode({
+        hasStandardPiP,
+        hasWebkitPiP,
+        hasWebkitFullscreen,
+        isIOS,
+      }),
+    );
+
+    if (!el) return;
+    const onEnterPiP = () => setIsPipActive(true);
+    const onLeavePiP = () => setIsPipActive(false);
+    const onWebkitModeChange = () => {
+      setIsPipActive(el.webkitPresentationMode === 'picture-in-picture');
+    };
+    el.addEventListener('enterpictureinpicture', onEnterPiP);
+    el.addEventListener('leavepictureinpicture', onLeavePiP);
+    el.addEventListener('webkitpresentationmodechanged', onWebkitModeChange);
+    return () => {
+      el.removeEventListener('enterpictureinpicture', onEnterPiP);
+      el.removeEventListener('leavepictureinpicture', onLeavePiP);
+      el.removeEventListener('webkitpresentationmodechanged', onWebkitModeChange);
+    };
+  }, [videoRef, sourceIdentity]);
+
+  // Lightweight timeline frame thumbnail extractor (lazy-initialized only when scrubbing!)
+  const previewSource = useMemo(
+    () => selectLightweightPreviewSource(qualities, previewMediaUrl || src, previewMediaKind),
+    [qualities, previewMediaUrl, src, previewMediaKind],
+  );
+
+  useEffect(() => {
+    thumbnailExtractorRef.current?.destroy();
+    thumbnailExtractorRef.current = null;
+    setScrubPreviewFrame(null);
+
+    if (!previewSource) return;
+    const extractor = new TimelineThumbnailExtractor(previewSource.url, previewSource.kind);
+    thumbnailExtractorRef.current = extractor;
+
+    const unsubscribe = extractor.subscribe((bucketIndex, dataUrl) => {
+      setScrubPreviewFrame((prev) => {
+        if (!prev || prev.bucketIndex === bucketIndex || prev.isApproximate) {
+          return { bucketIndex, dataUrl, isApproximate: false };
+        }
+        return prev;
+      });
+    });
+
+    return () => {
+      unsubscribe();
+      extractor.destroy();
+      if (thumbnailExtractorRef.current === extractor) {
+        thumbnailExtractorRef.current = null;
+      }
+    };
+  }, [previewSource]);
 
   // Sync fullscreen state across standard & WebKit browsers
   useEffect(() => {
@@ -240,16 +418,37 @@ export function CinemaVideoPlayer({
     };
   }, []);
 
-  // Cleanup timers on unmount
+  // Cleanup timers on unmount & clear speed boost if window loses focus mid-press
   useEffect(() => {
+    const onBlur = () => {
+      if (longPressTimerRef.current) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      const info = pointerDownInfoRef.current;
+      if (info?.boosted) {
+        info.boosted = false;
+        setIsSpeedBoosted(false);
+        if (videoRef.current) {
+          try {
+            videoRef.current.playbackRate = info.savedSpeed;
+          } catch {
+            // Ignore playbackRate errors on detached/unready media
+          }
+        }
+      }
+    };
+    window.addEventListener('blur', onBlur);
     return () => {
+      window.removeEventListener('blur', onBlur);
       if (hideControlsTimerRef.current) window.clearTimeout(hideControlsTimerRef.current);
+      if (lockHintTimerRef.current) window.clearTimeout(lockHintTimerRef.current);
       if (singleTapTimerRef.current) window.clearTimeout(singleTapTimerRef.current);
       if (longPressTimerRef.current) window.clearTimeout(longPressTimerRef.current);
       if (rippleTimerRef.current) window.clearTimeout(rippleTimerRef.current);
       if (centerFeedbackTimerRef.current) window.clearTimeout(centerFeedbackTimerRef.current);
     };
-  }, []);
+  }, [videoRef]);
 
   const flashCenterFeedback = useCallback((kind: CenterFeedback['kind'], label: string) => {
     feedbackSeqRef.current += 1;
@@ -445,27 +644,313 @@ export function CinemaVideoPlayer({
     }
   }, [fullscreenTargetRef, videoRef]);
 
-  const togglePiP = useCallback(async () => {
-    const el = videoRef.current as
-      | (HTMLVideoElement & { requestPictureInPicture?: () => Promise<PictureInPictureWindow> })
-      | null;
+  const enterPiP = useCallback(async () => {
+    const el = videoRef.current as WebKitVideoElement | null;
     if (!el) return;
     try {
+      if (pipStrategy === 'webkit_pip' && typeof el.webkitSetPresentationMode === 'function') {
+        el.webkitSetPresentationMode('picture-in-picture');
+        setIsPipActive(true);
+        return;
+      }
+      if (pipStrategy === 'standard' && typeof el.requestPictureInPicture === 'function') {
+        if (!document.pictureInPictureElement) {
+          await el.requestPictureInPicture();
+          setIsPipActive(true);
+        }
+        return;
+      }
+      if (pipStrategy === 'webkit_fullscreen_pip' && typeof el.webkitEnterFullscreen === 'function') {
+        el.webkitEnterFullscreen();
+        flashCenterFeedback('info', 'Сверните браузер — откроется мини-окно');
+      }
+    } catch {
+      // Browser declined PiP (e.g. missing user gesture or unsupported codec)
+    }
+  }, [videoRef, pipStrategy, flashCenterFeedback]);
+
+  const togglePiP = useCallback(async () => {
+    const el = videoRef.current as WebKitVideoElement | null;
+    if (!el) return;
+    try {
+      if (pipStrategy === 'webkit_pip' && typeof el.webkitSetPresentationMode === 'function') {
+        if (el.webkitPresentationMode === 'picture-in-picture') {
+          el.webkitSetPresentationMode('inline');
+          setIsPipActive(false);
+        } else {
+          el.webkitSetPresentationMode('picture-in-picture');
+          setIsPipActive(true);
+        }
+        return;
+      }
       if (document.pictureInPictureElement) {
         await document.exitPictureInPicture();
         setIsPipActive(false);
-      } else if (typeof el.requestPictureInPicture === 'function') {
-        await el.requestPictureInPicture();
-        setIsPipActive(true);
+        return;
       }
+      await enterPiP();
     } catch {
       // Browser declined PiP
     }
-  }, [videoRef]);
+  }, [videoRef, pipStrategy, enterPiP]);
+
+  // Media Session API: lock-screen controls (iOS & Android) + Auto-PiP on browser minimize (Chrome Android/Desktop)
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      if (typeof MediaMetadata !== 'undefined') {
+        ms.metadata = new MediaMetadata({
+          title: title || 'Кадр',
+          artist: mediaArtist || subtitle || 'Кадр',
+          album: 'Кадр · Просмотр без рекламы',
+          artwork: poster
+            ? [
+                { src: poster, sizes: '512x512', type: 'image/jpeg' },
+                { src: poster, sizes: '256x256', type: 'image/jpeg' },
+              ]
+            : undefined,
+        });
+      }
+    } catch {
+      // Ignore unsupported MediaMetadata in partial implementations
+    }
+
+    const safeSetHandler = (
+      action: MediaSessionAction,
+      handler: MediaSessionActionHandler | null,
+    ) => {
+      try {
+        ms.setActionHandler(action, handler);
+      } catch {
+        // Some browsers don't support every MediaSession action
+      }
+    };
+
+    safeSetHandler('play', () => {
+      const el = videoRef.current;
+      if (el) void el.play().catch(() => {});
+    });
+    safeSetHandler('pause', () => {
+      videoRef.current?.pause();
+    });
+    safeSetHandler('seekbackward', (details) => {
+      seekBy(-(details?.seekOffset || DOUBLE_TAP_SEEK_SECONDS), false);
+    });
+    safeSetHandler('seekforward', (details) => {
+      seekBy(details?.seekOffset || DOUBLE_TAP_SEEK_SECONDS, false);
+    });
+    safeSetHandler('seekto', (details) => {
+      if (typeof details?.seekTime === 'number' && Number.isFinite(details.seekTime)) {
+        seekTo(details.seekTime);
+      }
+    });
+    safeSetHandler('previoustrack', hasPrevEpisode && onPrevEpisode ? () => onPrevEpisode() : null);
+    safeSetHandler('nexttrack', hasNextEpisode && onNextEpisode ? () => onNextEpisode() : null);
+    // Chrome Android & Desktop Auto-PiP when user switches tabs or minimizes browser
+    safeSetHandler('enterpictureinpicture' as MediaSessionAction, () => {
+      void enterPiP();
+    });
+
+    return () => {
+      const actions: MediaSessionAction[] = [
+        'play',
+        'pause',
+        'seekbackward',
+        'seekforward',
+        'seekto',
+        'previoustrack',
+        'nexttrack',
+        'enterpictureinpicture' as MediaSessionAction,
+      ];
+      for (const action of actions) {
+        safeSetHandler(action, null);
+      }
+    };
+  }, [
+    title,
+    subtitle,
+    mediaArtist,
+    poster,
+    videoRef,
+    seekBy,
+    seekTo,
+    hasPrevEpisode,
+    hasNextEpisode,
+    onPrevEpisode,
+    onNextEpisode,
+    enterPiP,
+  ]);
+
+  // Keep Media Session playback state & position synced for lock screen scrubber
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator)) return;
+    const ms = navigator.mediaSession;
+    try {
+      ms.playbackState = isPlaying ? 'playing' : 'paused';
+      if (typeof ms.setPositionState === 'function' && effectiveDuration > 0) {
+        ms.setPositionState({
+          duration: effectiveDuration,
+          playbackRate: playbackSpeed || 1,
+          position: Math.max(0, Math.min(effectiveDuration, currentTime)),
+        });
+      }
+    } catch {
+      // Ignore InvalidStateError on live or transitioning streams
+    }
+  }, [isPlaying, effectiveDuration, playbackSpeed, currentTime]);
+
+  // Sleep Timer countdown & 3-second gentle volume fade-out
+  const handleSelectSleepPreset = useCallback(
+    (preset: SleepTimerPreset) => {
+      setSleepTriggeredBanner(false);
+      if (sleepSavedVolumeRef.current !== null && videoRef.current) {
+        try {
+          videoRef.current.volume = sleepSavedVolumeRef.current;
+        } catch {
+          // Ignore locked mobile volume
+        }
+        sleepSavedVolumeRef.current = null;
+      }
+      setSleepPreset(preset);
+      if (preset === 'off' || preset === 'end_of_video') {
+        setSleepRemainingSec(null);
+      } else {
+        const minutes = Number(preset);
+        setSleepRemainingSec(Number.isFinite(minutes) ? minutes * 60 : null);
+      }
+    },
+    [videoRef],
+  );
+
+  useEffect(() => {
+    if (sleepPreset === 'off' || sleepPreset === 'end_of_video' || sleepRemainingSec === null) {
+      return;
+    }
+    const interval = window.setInterval(() => {
+      setSleepRemainingSec((prev) => {
+        if (prev === null) return null;
+        const next = Math.max(0, prev - 1);
+        const el = videoRef.current;
+        if (el && next <= 3 && next > 0) {
+          if (sleepSavedVolumeRef.current === null) {
+            sleepSavedVolumeRef.current = el.volume;
+          }
+          try {
+            el.volume = (sleepSavedVolumeRef.current ?? 1) * computeSleepFadeMultiplier(next);
+          } catch {
+            // Ignore locked mobile volume
+          }
+        }
+        if (next === 0) {
+          if (el) {
+            el.pause();
+            if (sleepSavedVolumeRef.current !== null) {
+              try {
+                el.volume = sleepSavedVolumeRef.current;
+              } catch {
+                // Ignore locked mobile volume
+              }
+              sleepSavedVolumeRef.current = null;
+            }
+          }
+          setSleepPreset('off');
+          setSleepTriggeredBanner(true);
+          return null;
+        }
+        return next;
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [sleepPreset, sleepRemainingSec, videoRef]);
+
+  // External .srt / .vtt subtitle file handler
+  const handleSubtitleFileChange = useCallback(async (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    try {
+      const buffer = await file.arrayBuffer();
+      const text = decodeSubtitleBuffer(buffer);
+      const parsed = parseSubtitleText(text);
+      if (parsed.length === 0) {
+        setSubtitleError('Не удалось распознать реплики — нужен файл .srt или .vtt');
+        return;
+      }
+      setSubtitleCues(parsed);
+      setSubtitleFileName(file.name);
+      setSubtitlesEnabled(true);
+      setSubtitleOffsetSec(0);
+      setSubtitleError(null);
+      flashCenterFeedback('info', `Субтитры: ${parsed.length}`);
+    } catch {
+      setSubtitleError('Не удалось прочитать файл субтитров');
+    }
+  }, [flashCenterFeedback]);
+
+  // Screen lock helpers
+  const revealUnlockBriefly = useCallback(() => {
+    setLockButtonVisible(true);
+    if (lockHintTimerRef.current) {
+      window.clearTimeout(lockHintTimerRef.current);
+    }
+    lockHintTimerRef.current = window.setTimeout(() => {
+      setLockButtonVisible(false);
+    }, 3200);
+  }, []);
+
+  const toggleScreenLock = useCallback(() => {
+    setIsLocked((prev) => {
+      const next = !prev;
+      if (next) {
+        setSettingsOpen(false);
+        setControlsVisible(false);
+        revealUnlockBriefly();
+      } else {
+        if (lockHintTimerRef.current) {
+          window.clearTimeout(lockHintTimerRef.current);
+          lockHintTimerRef.current = null;
+        }
+        setLockButtonVisible(false);
+        wakeControls();
+      }
+      return next;
+    });
+  }, [revealUnlockBriefly, wakeControls]);
+
+  const toggleAutoPlayNext = useCallback(() => {
+    setAutoPlayNext((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(AUTOPLAY_NEXT_STORAGE_KEY, next ? '1' : '0');
+      } catch {
+        // Ignore storage restrictions
+      }
+      if (!next) {
+        setAutoNextCountdownSec(null);
+      }
+      return next;
+    });
+  }, []);
+
+  // Auto-next 5-second countdown ticker
+  useEffect(() => {
+    if (autoNextCountdownSec === null) return;
+    if (autoNextCountdownSec <= 0) {
+      setAutoNextCountdownSec(null);
+      autoNextActionRef.current?.();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAutoNextCountdownSec((prev) => (prev === null ? null : prev - 1));
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [autoNextCountdownSec]);
 
   // Global keyboard shortcuts while player is mounted
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (isLocked) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -513,7 +998,13 @@ export function CinemaVideoPlayer({
         case 'speed_step': {
           const nextSpeed = stepPlaybackSpeed(playbackSpeed, action.direction);
           onPlaybackSpeedChange(nextSpeed);
-          if (videoRef.current) videoRef.current.playbackRate = nextSpeed;
+          if (videoRef.current) {
+            try {
+              videoRef.current.playbackRate = nextSpeed;
+            } catch {
+              // Ignore unsupported playbackRate on unready media
+            }
+          }
           flashCenterFeedback('speed', `${nextSpeed}×`);
           wakeControls();
           break;
@@ -537,6 +1028,7 @@ export function CinemaVideoPlayer({
     videoRef,
     flashCenterFeedback,
     wakeControls,
+    isLocked,
   ]);
 
   // --- Stage pointer gesture handling (double-tap left/right seek, center play/toggle HUD, hold 2x boost) ---
@@ -550,12 +1042,20 @@ export function CinemaVideoPlayer({
       info.boosted = false;
       setIsSpeedBoosted(false);
       if (videoRef.current) {
-        videoRef.current.playbackRate = info.savedSpeed;
+        try {
+          videoRef.current.playbackRate = info.savedSpeed;
+        } catch {
+          // Ignore playbackRate errors on unready media
+        }
       }
     }
   }, [videoRef]);
 
   const handleStagePointerDown = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (isLocked) {
+      revealUnlockBriefly();
+      return;
+    }
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     if (settingsOpen) {
       setSettingsOpen(false);
@@ -583,12 +1083,17 @@ export function CinemaVideoPlayer({
         if (!info || !el || el.paused) return;
         info.boosted = true;
         setIsSpeedBoosted(true);
-        el.playbackRate = LONG_PRESS_SPEED;
+        try {
+          el.playbackRate = LONG_PRESS_SPEED;
+        } catch {
+          // Ignore unsupported playbackRate
+        }
       }, LONG_PRESS_BOOST_MS);
     }
   };
 
   const handleStagePointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (isLocked) return;
     if (e.pointerType === 'mouse') {
       wakeControls();
     }
@@ -603,6 +1108,7 @@ export function CinemaVideoPlayer({
   };
 
   const handleStagePointerUp = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (isLocked) return;
     const info = pointerDownInfoRef.current;
     const wasBoosted = Boolean(info?.boosted);
     clearLongPress();
@@ -682,9 +1188,21 @@ export function CinemaVideoPlayer({
   const resolveScrubFromClientX = useCallback(
     (clientX: number) => {
       const track = trackRef.current;
-      if (!track) return { ratio: 0, timeSeconds: 0 };
+      if (!track) return { ratio: 0, timeSeconds: 0, trackWidth: 0 };
       const rect = track.getBoundingClientRect();
-      return computeScrubPosition(clientX, rect.left, rect.width, effectiveDuration);
+      const pos = computeScrubPosition(clientX, rect.left, rect.width, effectiveDuration);
+      return { ...pos, trackWidth: rect.width };
+    },
+    [effectiveDuration],
+  );
+
+  const requestScrubPreviewFrame = useCallback(
+    (timeSeconds: number) => {
+      if (effectiveDuration <= 0) return;
+      const extractor = thumbnailExtractorRef.current;
+      if (!extractor) return;
+      const result = extractor.requestFrame(timeSeconds, effectiveDuration);
+      setScrubPreviewFrame(result);
     },
     [effectiveDuration],
   );
@@ -696,17 +1214,21 @@ export function CinemaVideoPlayer({
     } catch {
       // Synthetic or touch pointer events may not support capture
     }
-    const { ratio, timeSeconds } = resolveScrubFromClientX(e.clientX);
+    const { ratio, timeSeconds, trackWidth } = resolveScrubFromClientX(e.clientX);
+    if (trackWidth > 0) setTrackWidthPx(trackWidth);
     setIsScrubbing(true);
     setScrubTime(timeSeconds);
     setHoverScrub({ ratio, time: timeSeconds });
+    requestScrubPreviewFrame(timeSeconds);
     setControlsVisible(true);
   };
 
   const handleScrubPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
     e.stopPropagation();
-    const { ratio, timeSeconds } = resolveScrubFromClientX(e.clientX);
+    const { ratio, timeSeconds, trackWidth } = resolveScrubFromClientX(e.clientX);
+    if (trackWidth > 0) setTrackWidthPx(trackWidth);
     setHoverScrub({ ratio, time: timeSeconds });
+    requestScrubPreviewFrame(timeSeconds);
     if (isScrubbing) {
       setScrubTime(timeSeconds);
     }
@@ -725,6 +1247,10 @@ export function CinemaVideoPlayer({
     const { timeSeconds } = resolveScrubFromClientX(e.clientX);
     setIsScrubbing(false);
     setScrubTime(null);
+    if (e.pointerType === 'touch') {
+      setHoverScrub(null);
+    }
+    thumbnailExtractorRef.current?.cancelPending();
     seekTo(timeSeconds);
     scheduleAutoHide();
   };
@@ -760,7 +1286,38 @@ export function CinemaVideoPlayer({
     return qualities.find((q) => q.id === activeQualityId) ?? qualities[0];
   }, [qualities, activeQualityId]);
 
-  const showOverlay = controlsVisible || !isPlaying || settingsOpen || isScrubbing;
+  const activeSkipAction = useMemo(
+    () =>
+      resolveActiveSkipAction({
+        currentTimeSec: currentTime,
+        durationSec: effectiveDuration,
+        skipSegments,
+        isEpisodic: isEpisodic || hasPrevEpisode || hasNextEpisode,
+        quickSkipDismissed,
+      }),
+    [currentTime, effectiveDuration, skipSegments, isEpisodic, hasPrevEpisode, hasNextEpisode, quickSkipDismissed],
+  );
+
+  const skipMarkers = useMemo(
+    () => getSkipTimelineMarkers(skipSegments, effectiveDuration),
+    [skipSegments, effectiveDuration],
+  );
+
+  const hoverSkipMarker = useMemo(
+    () => (hoverScrub ? findSkipMarkerAtTime(skipMarkers, hoverScrub.time) : null),
+    [skipMarkers, hoverScrub],
+  );
+
+  const activeSubtitleCues = useMemo(
+    () =>
+      subtitlesEnabled && subtitleCues.length > 0
+        ? findActiveSubtitleCues(subtitleCues, currentTime, subtitleOffsetSec)
+        : [],
+    [subtitlesEnabled, subtitleCues, currentTime, subtitleOffsetSec],
+  );
+
+  const showOverlay = !isLocked && (controlsVisible || !isPlaying || settingsOpen || isScrubbing);
+  const sleepActive = sleepPreset !== 'off';
 
   return (
     <div
@@ -769,22 +1326,35 @@ export function CinemaVideoPlayer({
       data-controls-visible={showOverlay ? 'true' : 'false'}
       data-playing={isPlaying ? 'true' : 'false'}
       data-fit-mode={fitMode}
+      data-locked={isLocked ? 'true' : 'false'}
       onMouseLeave={() => {
         setHoverScrub(null);
+        thumbnailExtractorRef.current?.cancelPending();
         if (isPlaying && !settingsOpen && !isScrubbing) {
           setControlsVisible(false);
         }
       }}
       className={`group/player relative flex h-full w-full select-none items-center justify-center overflow-hidden bg-black ${
-        !showOverlay && isPlaying ? 'cursor-none' : 'cursor-default'
+        !showOverlay && isPlaying && !isLocked ? 'cursor-none' : 'cursor-default'
       }`}
     >
-      {/* Underlying HTML5 Video Element (no ugly native browser chrome) */}
+      {/* Hidden subtitle file input (.srt / .vtt) */}
+      <input
+        ref={subtitleInputRef}
+        type="file"
+        accept=".srt,.vtt,text/vtt,application/x-subrip"
+        data-testid="cinema-subtitle-file-input"
+        onChange={handleSubtitleFileChange}
+        className="sr-only"
+      />
+
+      {/* Underlying HTML5 Video Element (configured for cross-platform iPhone & Android PiP) */}
       <video
         ref={videoRef}
         src={src}
         autoPlay={autoPlay}
         playsInline
+        disablePictureInPicture={false}
         preload="auto"
         poster={poster}
         onLoadedData={() => {
@@ -832,6 +1402,7 @@ export function CinemaVideoPlayer({
         }}
         onPlay={(e) => {
           setIsPlaying(true);
+          setAutoNextCountdownSec(null);
           onVideoPlay?.(e.currentTarget);
         }}
         onPause={(e) => {
@@ -841,12 +1412,34 @@ export function CinemaVideoPlayer({
         }}
         onSeeked={(e) => {
           setCurrentTime(e.currentTarget.currentTime);
+          if (
+            Number.isFinite(e.currentTarget.duration) &&
+            e.currentTarget.duration > 5 &&
+            e.currentTarget.currentTime < e.currentTarget.duration - 2
+          ) {
+            setAutoNextCountdownSec(null);
+          }
           updateBuffered();
           onVideoSeeked?.(e.currentTarget);
         }}
         onEnded={(e) => {
           setIsPlaying(false);
           setControlsVisible(true);
+          if (sleepPreset === 'end_of_video') {
+            setSleepPreset('off');
+            setSleepRemainingSec(null);
+            setSleepTriggeredBanner(true);
+            setAutoNextCountdownSec(null);
+          } else if (
+            shouldStartAutoNextCountdown({
+              hasNextEpisode: Boolean(hasNextEpisode && (nextEpisodePrompt?.onPlay || onNextEpisode)),
+              autoPlayNext,
+              sleepPreset,
+            })
+          ) {
+            nextEpisodePrompt?.onPrefetch?.();
+            setAutoNextCountdownSec(AUTOPLAY_NEXT_COUNTDOWN_SECONDS);
+          }
           onVideoEnded?.(e.currentTarget);
         }}
         onVolumeChange={(e) => {
@@ -866,28 +1459,52 @@ export function CinemaVideoPlayer({
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
         onPointerCancel={clearLongPress}
+        onPointerLeave={clearLongPress}
         className="absolute inset-0 z-10 touch-manipulation"
       />
 
-      {/* Top Gradient Scrim (visible in fullscreen or when controls visible) */}
+      {/* Top Gradient Scrim (visible in fullscreen or when controls/sleep indicator visible) */}
       <div
         className={`pointer-events-none absolute inset-x-0 top-0 z-20 flex items-start justify-between gap-3 bg-gradient-to-b from-black/80 via-black/35 to-transparent px-4 pt-3 pb-10 transition-opacity duration-200 ${
-          showOverlay ? 'opacity-100' : 'opacity-0'
+          showOverlay || sleepActive ? 'opacity-100' : 'opacity-0'
         }`}
       >
-        <div className="min-w-0">
-          {isFullscreen && (
-            <>
+        <div className="flex min-w-0 items-center gap-2.5">
+          {isFullscreen && showOverlay && (
+            <div className="min-w-0">
               <p className="truncate text-sm font-semibold text-white drop-shadow-xs sm:text-base">
                 {title}
               </p>
               {subtitle && (
                 <p className="truncate text-xs text-zinc-300 drop-shadow-xs">{subtitle}</p>
               )}
-            </>
+            </div>
+          )}
+          {sleepActive && (
+            <button
+              type="button"
+              data-testid="cinema-sleep-badge"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (isLocked) return;
+                setSettingsOpen(true);
+                setSettingsTab('sleep');
+              }}
+              title="Настройки таймера сна"
+              className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-zinc-950/80 px-2.5 py-1 font-mono text-[11px] font-semibold text-blue-300 tabular-nums shadow-md ring-1 ring-white/15 backdrop-blur-md transition-colors hover:bg-zinc-900"
+            >
+              <Moon className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <span>
+                {sleepPreset === 'end_of_video'
+                  ? 'До конца'
+                  : sleepRemainingSec !== null
+                    ? formatSleepCountdown(sleepRemainingSec)
+                    : `${sleepPreset} мин`}
+              </span>
+            </button>
           )}
         </div>
-        {topRightOverlay && (
+        {topRightOverlay && showOverlay && (
           <div className="pointer-events-auto flex shrink-0 items-center gap-2">
             {topRightOverlay}
           </div>
@@ -949,6 +1566,9 @@ export function CinemaVideoPlayer({
           )}
           {centerFeedback.kind === 'speed' && (
             <FastForward className="h-6 w-6 text-blue-400" aria-hidden="true" />
+          )}
+          {centerFeedback.kind === 'info' && (
+            <PictureInPicture2 className="h-5 w-5 text-blue-400" aria-hidden="true" />
           )}
           <span className="font-mono text-xs font-semibold tabular-nums">
             {centerFeedback.label}
@@ -1025,186 +1645,267 @@ export function CinemaVideoPlayer({
         </div>
       )}
 
-      {/* Next Episode Floating Action Prompt */}
-      {nextEpisodePrompt && (
-        <div className="absolute right-4 bottom-20 z-30 flex items-center gap-3 rounded-xl border border-zinc-700/90 bg-zinc-950/92 px-3.5 py-2.5 shadow-xl backdrop-blur-md">
-          <div className="min-w-0">
-            <p className="text-[11px] font-medium text-zinc-400">Следующая серия</p>
-            <p className="max-w-[200px] truncate text-xs font-semibold text-white">
-              Серия {nextEpisodePrompt.number}
-              {nextEpisodePrompt.title && !/серия/i.test(nextEpisodePrompt.title)
-                ? ` · ${nextEpisodePrompt.title}`
-                : ''}
-            </p>
-          </div>
+      {/* External Subtitles Overlay (.srt / .vtt) */}
+      {activeSubtitleCues.length > 0 && (
+        <div
+          data-testid="cinema-subtitle-overlay"
+          aria-live="off"
+          className={`pointer-events-none absolute inset-x-4 z-25 flex flex-col items-center gap-1 text-center transition-all duration-200 sm:inset-x-10 ${
+            showOverlay ? 'bottom-20 sm:bottom-24' : 'bottom-5 sm:bottom-8'
+          }`}
+        >
+          {activeSubtitleCues.map((cue, idx) => (
+            <span
+              key={`${cue.start}-${idx}`}
+              className={`max-w-[90%] whitespace-pre-line rounded-md bg-black/78 px-3 py-1 font-medium leading-snug text-white shadow-md backdrop-blur-[2px] ${
+                subtitleFontSize === 'sm'
+                  ? 'text-xs sm:text-sm'
+                  : subtitleFontSize === 'lg'
+                    ? 'text-base sm:text-xl'
+                    : 'text-sm sm:text-base'
+              }`}
+            >
+              {cue.text}
+            </span>
+          ))}
+        </div>
+      )}
+
+      {/* Screen Lock Unlock Pill */}
+      {isLocked && lockButtonVisible && (
+        <div className="absolute bottom-7 left-1/2 z-40 -translate-x-1/2">
           <button
             type="button"
-            onPointerEnter={nextEpisodePrompt.onPrefetch}
+            data-testid="cinema-unlock-btn"
             onClick={(e) => {
               e.stopPropagation();
-              nextEpisodePrompt.onPlay();
+              toggleScreenLock();
             }}
-            className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
+            className="inline-flex min-h-[40px] items-center gap-2 rounded-full border border-white/20 bg-zinc-950/90 px-4 py-2 text-xs font-semibold text-white shadow-2xl backdrop-blur-md transition-colors hover:bg-[#2563EB]"
           >
-            <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>Включить</span>
+            <Unlock className="h-4 w-4" aria-hidden="true" />
+            <span>Разблокировать экран</span>
           </button>
         </div>
       )}
 
-      {/* Settings Popover (Speed, Quality, Frame Fit, Platform Embed Switch) */}
-      {settingsOpen && (
+      {/* Sleep Timer Triggered Banner */}
+      {sleepTriggeredBanner && (
         <div
-          role="dialog"
-          aria-label="Настройки плеера"
-          data-testid="cinema-settings-menu"
+          data-testid="cinema-sleep-triggered"
           onClick={(e) => e.stopPropagation()}
-          className="absolute right-3 bottom-16 z-40 w-64 overflow-hidden rounded-xl border border-white/15 bg-zinc-950/95 text-xs text-zinc-100 shadow-2xl backdrop-blur-xl sm:right-4"
+          className="absolute top-1/2 left-1/2 z-40 flex w-[min(320px,90%)] -translate-x-1/2 -translate-y-1/2 flex-col items-center gap-3 rounded-2xl border border-white/15 bg-zinc-950/95 p-5 text-center shadow-2xl backdrop-blur-xl"
         >
-          {settingsTab === 'main' && (
-            <div className="divide-y divide-white/10 py-1">
-              <button
-                type="button"
-                onClick={() => setSettingsTab('speed')}
-                className="flex min-h-[40px] w-full items-center justify-between px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-              >
-                <span className="font-medium text-zinc-200">Скорость</span>
-                <span className="inline-flex items-center gap-1 font-mono text-zinc-400 tabular-nums">
-                  {playbackSpeed === 1 ? 'Обычная' : `${playbackSpeed}×`}
-                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                </span>
-              </button>
+          <Moon className="h-6 w-6 text-blue-400" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="text-sm font-semibold text-white">Таймер сна сработал</p>
+            <p className="text-xs text-zinc-400">Просмотр поставлен на паузу</p>
+          </div>
+          <div className="flex w-full items-center justify-center gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setSleepTriggeredBanner(false);
+                togglePlay(false);
+              }}
+              className="inline-flex min-h-[36px] flex-1 items-center justify-center rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#1D4ED8]"
+            >
+              Продолжить
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                handleSelectSleepPreset('15');
+                togglePlay(false);
+              }}
+              className="inline-flex min-h-[36px] flex-1 items-center justify-center rounded-lg border border-white/15 bg-white/10 px-3 py-1.5 text-xs font-semibold text-zinc-100 hover:bg-white/20"
+            >
+              +15 мин
+            </button>
+          </div>
+        </div>
+      )}
 
-              {qualities && qualities.length >= 2 && onSelectQuality && (
-                <button
-                  type="button"
-                  onClick={() => setSettingsTab('quality')}
-                  className="flex min-h-[40px] w-full items-center justify-between px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-                >
-                  <span className="font-medium text-zinc-200">Качество</span>
-                  <span className="inline-flex items-center gap-1 font-mono text-blue-400 tabular-nums">
-                    {activeQuality?.label || qualityLabel || 'Авто'}
-                    <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                  </span>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
-                className="flex min-h-[40px] w-full items-center justify-between px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-              >
-                <span className="font-medium text-zinc-200">Масштаб кадра</span>
-                <span className="text-zinc-400">
-                  {fitMode === 'cover' ? 'Заполнить' : 'По размеру'}
-                </span>
-              </button>
-
-              {onRestartFromBeginning && (resumedFromSec >= 5 || currentTime >= 15) && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRestartFromBeginning();
-                    setSettingsOpen(false);
-                  }}
-                  className="flex min-h-[40px] w-full items-center justify-between px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-                >
-                  <span className="font-medium text-zinc-200">Смотреть с начала</span>
-                  <RotateCcw className="h-3.5 w-3.5 text-zinc-400" aria-hidden="true" />
-                </button>
-              )}
-
-              {onSwitchToEmbed && (
-                <button
-                  type="button"
-                  data-testid="cinema-switch-embed-btn"
-                  onClick={() => {
-                    setSettingsOpen(false);
-                    onSwitchToEmbed();
-                  }}
-                  className="flex min-h-[40px] w-full items-center justify-between px-3.5 py-2 text-left transition-colors hover:bg-white/10"
-                >
-                  <span className="font-medium text-blue-300">
-                    {fallbackEmbedLabel || 'Плеер площадки'}
-                  </span>
-                  <MonitorPlay className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          )}
-
-          {settingsTab === 'speed' && (
-            <div className="py-1">
-              <button
-                type="button"
-                onClick={() => setSettingsTab('main')}
-                className="flex min-h-[38px] w-full items-center gap-1.5 border-b border-white/10 px-3 py-2 text-left font-semibold text-zinc-200 hover:bg-white/10"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Скорость воспроизведения</span>
-              </button>
-              <div className="max-h-56 overflow-y-auto py-1">
-                {CINEMA_PLAYBACK_SPEEDS.map((spd) => (
-                  <button
-                    key={spd}
-                    type="button"
-                    onClick={() => {
-                      onPlaybackSpeedChange(spd);
-                      if (videoRef.current) videoRef.current.playbackRate = spd;
-                      setSettingsOpen(false);
-                      setSettingsTab('main');
-                    }}
-                    className="flex min-h-[36px] w-full items-center justify-between px-3.5 py-1.5 text-left font-mono tabular-nums transition-colors hover:bg-white/10"
-                  >
-                    <span className={playbackSpeed === spd ? 'font-semibold text-white' : 'text-zinc-300'}>
-                      {spd === 1 ? '1× (Обычная)' : `${spd}×`}
-                    </span>
-                    {playbackSpeed === spd && (
-                      <Check className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {settingsTab === 'quality' && qualities && onSelectQuality && (
-            <div className="py-1">
-              <button
-                type="button"
-                onClick={() => setSettingsTab('main')}
-                className="flex min-h-[38px] w-full items-center gap-1.5 border-b border-white/10 px-3 py-2 text-left font-semibold text-zinc-200 hover:bg-white/10"
-              >
-                <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Качество видео</span>
-              </button>
-              <div className="max-h-56 overflow-y-auto py-1">
-                {qualities.map((opt, idx) => {
-                  const selected = activeQuality?.id === opt.id;
-                  return (
-                    <button
-                      key={opt.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectQuality(opt.id);
-                        setSettingsOpen(false);
-                        setSettingsTab('main');
-                      }}
-                      className="flex min-h-[36px] w-full items-center justify-between px-3.5 py-1.5 text-left font-mono tabular-nums transition-colors hover:bg-white/10"
-                    >
-                      <span className={selected ? 'font-semibold text-white' : 'text-zinc-300'}>
-                        {idx === 0 ? `${opt.label} (макс.)` : opt.label}
-                      </span>
-                      {selected && (
-                        <Check className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+      {/* Smart Skip Opening / Skip Ending Floating Button */}
+      {!isLocked && activeSkipAction && !sleepTriggeredBanner && (
+        <div
+          className={`absolute right-4 z-[35] flex items-center gap-1.5 transition-all duration-200 ${
+            nextEpisodePrompt ? 'bottom-40' : showOverlay ? 'bottom-24' : 'bottom-6'
+          }`}
+        >
+          <button
+            type="button"
+            data-testid="cinema-skip-opening-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              seekTo(activeSkipAction.targetSeconds);
+              flashCenterFeedback(
+                'speed',
+                activeSkipAction.kind === 'ending' ? 'Эндинг пропущен' : 'Опенинг пропущен',
+              );
+              if (!activeSkipAction.isExact) {
+                setQuickSkipDismissed(true);
+              }
+            }}
+            className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-white/20 bg-zinc-950/90 px-3.5 py-2 text-xs font-semibold text-white shadow-xl backdrop-blur-md transition-colors hover:border-blue-400/60 hover:bg-[#2563EB]"
+          >
+            <FastForward className="h-3.5 w-3.5 text-blue-300" aria-hidden="true" />
+            <span>{activeSkipAction.label}</span>
+          </button>
+          {!activeSkipAction.isExact && (
+            <button
+              type="button"
+              aria-label="Скрыть кнопку пропуска опенинга"
+              onClick={(e) => {
+                e.stopPropagation();
+                setQuickSkipDismissed(true);
+              }}
+              className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/15 bg-zinc-950/85 text-zinc-400 shadow-lg backdrop-blur-md transition-colors hover:bg-zinc-900 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
           )}
         </div>
+      )}
+
+      {/* Next Episode Floating Action Prompt / Auto-Next Countdown Card */}
+      {!isLocked &&
+        !sleepTriggeredBanner &&
+        (nextEpisodePrompt || (autoNextCountdownSec !== null && hasNextEpisode && onNextEpisode)) && (
+          <div
+            data-testid="cinema-next-episode-card"
+            data-countdown-active={autoNextCountdownSec !== null ? 'true' : 'false'}
+            onClick={(e) => e.stopPropagation()}
+            className="absolute right-4 bottom-24 z-[35] w-[min(320px,calc(100%-32px))] overflow-hidden rounded-xl border border-zinc-700/90 bg-zinc-950/94 shadow-2xl backdrop-blur-md"
+          >
+            <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium text-zinc-400">
+                  {autoNextCountdownSec !== null ? (
+                    <span className="font-mono text-blue-300 tabular-nums">
+                      Следующая серия через {autoNextCountdownSec} с
+                    </span>
+                  ) : (
+                    'Следующая серия'
+                  )}
+                </p>
+                <p className="truncate text-xs font-semibold text-white">
+                  {nextEpisodePrompt
+                    ? `Серия ${nextEpisodePrompt.number}${
+                        nextEpisodePrompt.title && !/серия/i.test(nextEpisodePrompt.title)
+                          ? ` · ${nextEpisodePrompt.title}`
+                          : ''
+                      }`
+                    : nextEpisodeLabel || 'Следующая серия'}
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-1.5">
+                {autoNextCountdownSec !== null && (
+                  <button
+                    type="button"
+                    data-testid="cinema-next-cancel-btn"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setAutoNextCountdownSec(null);
+                    }}
+                    className="inline-flex min-h-[34px] shrink-0 items-center justify-center rounded-lg border border-white/15 bg-white/10 px-2.5 py-1.5 text-xs font-semibold text-zinc-200 transition-colors hover:bg-white/20 hover:text-white"
+                  >
+                    Отмена
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="cinema-next-play-btn"
+                  onPointerEnter={nextEpisodePrompt?.onPrefetch}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setAutoNextCountdownSec(null);
+                    (nextEpisodePrompt?.onPlay ?? onNextEpisode)?.();
+                  }}
+                  className="inline-flex min-h-[34px] shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-[#2563EB] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#1D4ED8]"
+                >
+                  <SkipForward className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Включить</span>
+                </button>
+              </div>
+            </div>
+            {autoNextCountdownSec !== null && (
+              <div className="h-1 w-full bg-white/10">
+                <div
+                  className="h-full bg-[#2563EB] transition-all duration-1000 ease-linear"
+                  style={{
+                    width: `${Math.max(
+                      0,
+                      Math.min(
+                        100,
+                        ((AUTOPLAY_NEXT_COUNTDOWN_SECONDS - autoNextCountdownSec) /
+                          AUTOPLAY_NEXT_COUNTDOWN_SECONDS) *
+                          100,
+                      ),
+                    )}%`,
+                  }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+      {/* Settings Popover (Speed, Quality, Auto-Next, Subtitles, Sleep Timer, Frame Fit, Platform Embed Switch) */}
+      {settingsOpen && !isLocked && (
+        <PlayerSettingsPopover
+          tab={settingsTab}
+          onChangeTab={setSettingsTab}
+          onClose={() => {
+            setSettingsOpen(false);
+            setSettingsTab('main');
+          }}
+          playbackSpeed={playbackSpeed}
+          onSelectSpeed={(spd) => {
+            onPlaybackSpeedChange(spd);
+            if (videoRef.current) {
+              try {
+                videoRef.current.playbackRate = spd;
+              } catch {
+                // Ignore unsupported playbackRate
+              }
+            }
+          }}
+          qualities={qualities}
+          activeQuality={activeQuality}
+          qualityLabel={qualityLabel}
+          onSelectQuality={onSelectQuality}
+          fitMode={fitMode}
+          onToggleFitMode={() => setFitMode((m) => (m === 'contain' ? 'cover' : 'contain'))}
+          sleepPreset={sleepPreset}
+          sleepRemainingSec={sleepRemainingSec}
+          onSelectSleepPreset={handleSelectSleepPreset}
+          showAutoPlayOption={Boolean(isEpisodic || hasPrevEpisode || hasNextEpisode)}
+          autoPlayNext={autoPlayNext}
+          onToggleAutoPlayNext={toggleAutoPlayNext}
+          subtitleFileName={subtitleFileName}
+          subtitleCueCount={subtitleCues.length}
+          subtitlesEnabled={subtitlesEnabled}
+          subtitleOffsetSec={subtitleOffsetSec}
+          subtitleFontSize={subtitleFontSize}
+          subtitleError={subtitleError}
+          onTriggerSubtitleUpload={() => subtitleInputRef.current?.click()}
+          onToggleSubtitles={() => setSubtitlesEnabled((v) => !v)}
+          onChangeSubtitleOffset={(delta) =>
+            setSubtitleOffsetSec((prev) => Math.max(-10, Math.min(10, Number((prev + delta).toFixed(1)))))
+          }
+          onResetSubtitleOffset={() => setSubtitleOffsetSec(0)}
+          onChangeSubtitleFontSize={setSubtitleFontSize}
+          onClearSubtitles={() => {
+            setSubtitleCues([]);
+            setSubtitleFileName(null);
+            setSubtitleOffsetSec(0);
+            setSubtitleError(null);
+          }}
+          showRestartOption={Boolean(onRestartFromBeginning && (resumedFromSec >= 5 || currentTime >= 15))}
+          onRestartFromBeginning={onRestartFromBeginning}
+          fallbackEmbedLabel={fallbackEmbedLabel}
+          onSwitchToEmbed={onSwitchToEmbed}
+        />
       )}
 
       {/* Sleek Bottom Control Bar (over measured dark gradient scrim) */}
@@ -1230,22 +1931,63 @@ export function CinemaVideoPlayer({
           onPointerDown={handleScrubPointerDown}
           onPointerMove={handleScrubPointerMove}
           onPointerUp={handleScrubPointerUp}
+          onPointerCancel={() => {
+            setIsScrubbing(false);
+            setScrubTime(null);
+            setHoverScrub(null);
+          }}
           onPointerLeave={() => {
             if (!isScrubbing) setHoverScrub(null);
           }}
           onKeyDown={handleScrubKeyDown}
           className="group/scrub relative flex h-6 w-full cursor-pointer touch-none items-center focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-400"
         >
-          {/* Floating hover / drag timestamp tooltip */}
+          {/* Floating hover / scrub visual frame preview + timestamp */}
           {hoverScrub && effectiveDuration > 0 && (
             <div
-              data-testid="cinema-scrub-tooltip"
+              data-testid="cinema-scrub-preview"
               style={{
-                left: `${Math.max(5, Math.min(95, hoverScrub.ratio * 100))}%`,
+                left: `${clampPreviewCardPercent(hoverScrub.ratio, trackWidthPx, 176)}%`,
               }}
-              className="pointer-events-none absolute -top-7 -translate-x-1/2 rounded-md bg-zinc-950/92 px-2 py-0.5 font-mono text-[11px] font-semibold text-white tabular-nums shadow-md ring-1 ring-white/15"
+              className="pointer-events-none absolute bottom-8 z-40 flex w-36 -translate-x-1/2 flex-col items-center sm:w-44"
             >
-              {formatPlayerTime(hoverScrub.time)}
+              <div className="relative aspect-video w-full overflow-hidden rounded-lg border border-white/25 bg-zinc-950 shadow-2xl">
+                {scrubPreviewFrame?.dataUrl ? (
+                  <img
+                    src={scrubPreviewFrame.dataUrl}
+                    alt=""
+                    data-testid="cinema-scrub-preview-img"
+                    className="h-full w-full object-cover"
+                  />
+                ) : poster ? (
+                  <img
+                    src={poster}
+                    alt=""
+                    referrerPolicy="no-referrer"
+                    className="h-full w-full object-cover opacity-45"
+                  />
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center bg-zinc-900" />
+                )}
+                {!scrubPreviewFrame?.dataUrl && (
+                  <div className="absolute inset-0 flex items-center justify-center bg-black/25">
+                    <Loader2 className="h-4 w-4 animate-spin text-white/80" aria-hidden="true" />
+                  </div>
+                )}
+                <div className="absolute inset-x-0 bottom-0 flex items-center justify-between gap-1 bg-gradient-to-t from-black/90 via-black/60 to-transparent px-2 pt-3 pb-1">
+                  <span
+                    data-testid="cinema-scrub-tooltip"
+                    className="font-mono text-[11px] font-semibold text-white tabular-nums"
+                  >
+                    {formatPlayerTime(hoverScrub.time)}
+                  </span>
+                  {hoverSkipMarker && (
+                    <span className="truncate rounded bg-amber-500/85 px-1.5 py-0.5 text-[10px] font-semibold text-zinc-950">
+                      {hoverSkipMarker.label}
+                    </span>
+                  )}
+                </div>
+              </div>
             </div>
           )}
 
@@ -1268,6 +2010,18 @@ export function CinemaVideoPlayer({
               className="absolute inset-y-0 left-0 rounded-full bg-[#2563EB]"
               style={{ width: `${playedPercent}%` }}
             />
+            {/* Opening / Ending Segment Highlights */}
+            {skipMarkers.map((marker) => (
+              <div
+                key={marker.kind}
+                title={marker.label}
+                style={{
+                  left: `${marker.leftPercent}%`,
+                  width: `${Math.max(0.8, marker.widthPercent)}%`,
+                }}
+                className="pointer-events-none absolute inset-y-0 bg-amber-400/80"
+              />
+            ))}
           </div>
 
           {/* Scrub Thumb */}
@@ -1425,6 +2179,34 @@ export function CinemaVideoPlayer({
               </button>
             )}
 
+            {subtitleCues.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setSubtitlesEnabled((v) => !v)}
+                aria-pressed={subtitlesEnabled}
+                aria-label={subtitlesEnabled ? 'Выключить субтитры' : 'Включить субтитры'}
+                title={subtitlesEnabled ? 'Выключить субтитры' : 'Включить субтитры'}
+                className={`hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors sm:inline-flex ${
+                  subtitlesEnabled
+                    ? 'bg-blue-500/25 text-blue-300 hover:bg-blue-500/35'
+                    : 'text-zinc-300 hover:bg-white/15 hover:text-white'
+                }`}
+              >
+                <Subtitles className="h-4 w-4" aria-hidden="true" />
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={toggleScreenLock}
+              aria-label="Заблокировать экран от случайных нажатий"
+              data-testid="cinema-lock-btn"
+              title="Блокировка экрана"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-200 transition-colors hover:bg-white/15 hover:text-white focus-visible:outline-2 focus-visible:outline-blue-400"
+            >
+              <Lock className="h-4 w-4" aria-hidden="true" />
+            </button>
+
             <button
               type="button"
               onClick={() => {
@@ -1434,7 +2216,7 @@ export function CinemaVideoPlayer({
               aria-expanded={settingsOpen}
               aria-label="Настройки плеера"
               data-testid="cinema-settings-btn"
-              title="Настройки (скорость, качество, масштаб)"
+              title="Настройки (скорость, качество, субтитры, таймер сна)"
               className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-400 ${
                 settingsOpen
                   ? 'bg-white/20 text-white'
@@ -1449,9 +2231,14 @@ export function CinemaVideoPlayer({
                 type="button"
                 onClick={() => void togglePiP()}
                 aria-pressed={isPipActive}
-                aria-label={isPipActive ? 'Выйти из мини-окна' : 'Картинка в картинке'}
-                title="Картинка в картинке"
-                className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-lg text-zinc-200 transition-colors hover:bg-white/15 hover:text-white sm:inline-flex"
+                aria-label={isPipActive ? 'Выйти из мини-окна' : 'Смотреть в мини-окне (картинка в картинке)'}
+                data-testid="cinema-pip-btn"
+                title="Мини-окно поверх приложений (картинка в картинке)"
+                className={`inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition-colors focus-visible:outline-2 focus-visible:outline-blue-400 ${
+                  isPipActive
+                    ? 'bg-blue-500/25 text-blue-300 hover:bg-blue-500/35'
+                    : 'text-zinc-200 hover:bg-white/15 hover:text-white'
+                }`}
               >
                 <PictureInPicture2 className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -1503,8 +2290,8 @@ export class PlayerErrorBoundary extends Component<
     return { hasError: true };
   }
 
-  componentDidCatch(_error: Error, _info: ErrorInfo): void {
-    // Handled gracefully by recovery UI
+  componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[CinemaVideoPlayer] Runtime error caught by boundary:', error, info.componentStack);
   }
 
   componentDidUpdate(prevProps: PlayerErrorBoundaryProps): void {

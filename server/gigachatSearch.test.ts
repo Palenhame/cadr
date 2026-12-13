@@ -2550,3 +2550,159 @@ test('isRutubePaywallChannel and hasJunkVideoInResults block Rutube subscription
   };
   assert.equal(hasJunkVideoInResults([freeItem], 'series'), false);
 });
+
+test('searchVideosWithGigaChat preserves selected Pixar cartoon context («Вперёд» 2020), prevents Shikimori anime hijack, and builds film queries', async () => {
+  const seenReconCalls: Array<{ q: string; opts?: unknown }> = [];
+  const seenChatPrompts: string[] = [];
+  const seenCandidateQueries: string[] = [];
+  const seenCandidateMediaTypes: string[] = [];
+
+  let callCount = 0;
+  const response = await searchVideosWithGigaChat('Вперёд мультфильм 2020', 'priority', {
+    selectedTitle: {
+      title: 'Вперёд',
+      originalTitle: 'Onward',
+      contentType: 'cartoon',
+      year: '2020',
+      country: 'США',
+      episodesInfo: 'Полнометражный · 102 мин',
+      description: 'Два брата-эльфа Иэн и Барли отправляются в магическое путешествие, чтобы провести один день с отцом.',
+      matchReason: 'Тёплое приключение Pixar про семью',
+    },
+    deps: {
+      reconEntity: async (q, opts) => {
+        seenReconCalls.push({ q, opts });
+        // Even if a mocked/stale recon mistakenly returns an anime hint from Shikimori («Вперёд, Анпанман!»),
+        // exact selected cartoon mode MUST ignore the anime hint and strip Shikimori badges/links!
+        return {
+          inferredTypeHint: 'anime',
+          resolvedTitles: ['Вперёд, Анпанман!'],
+          facts: [
+            {
+              source: 'shikimori.one',
+              title: 'Вперёд, Анпанман! — Shikimori',
+              snippet: 'Аниме (movie): вышел полностью (1 сер.)',
+              url: 'https://shikimori.one/animes/10903',
+            },
+            {
+              source: 'ru.wikipedia.org',
+              title: 'Вперёд (мультфильм) — Википедия',
+              snippet: 'Американский компьютерно-анимационный фэнтезийный фильм Pixar 2020 года.',
+              url: 'https://ru.wikipedia.org/wiki/%D0%92%D0%BF%D0%B5%D1%80%D1%91%D0%B4_(%D0%BC%D1%83%D0%BB%D1%8C%D1%82%D1%84%D0%B8%D0%BB%D1%8C%D0%BC)',
+            },
+          ],
+          releaseHint: {
+            status: 'released',
+            note: '«Вперёд, Анпанман!» вышел полностью (1 сер., старт 2011-07-02).',
+            sourceLabel: 'Shikimori',
+            sourceUrl: 'https://shikimori.one/animes/10903',
+          },
+          referenceLinks: [
+            { title: 'Вперёд, Анпанман! — Shikimori', url: 'https://shikimori.one/animes/10903', source: 'Shikimori' },
+            { title: 'Вперёд (мультфильм) — Википедия', url: 'https://ru.wikipedia.org/wiki/Onward', source: 'Википедия' },
+          ],
+        };
+      },
+      callChat: async ({ messages }) => {
+        callCount += 1;
+        seenChatPrompts.push(messages.map((m) => m.content).join('\n---\n'));
+        if (callCount === 1) {
+          return {
+            content: JSON.stringify({
+              contentType: 'cartoon',
+              isBroadQuery: false,
+              canonicalTitle: 'Вперёд',
+              originalTitle: 'Onward',
+              releaseYear: '2020',
+              searchQueries: ['Вперёд мультфильм 2020', 'Вперёд Onward 2020'],
+              webQueries: ['Вперёд мультфильм 2020 смотреть онлайн'],
+              mustHave: 'полнометражный мультфильм Pixar 2020 года Вперёд (Onward)',
+              exclude: 'аниме Вперёд Анпанман, Няруко-сан, сериалы, обзоры',
+            }),
+            model: 'GigaChat-2-Max',
+            promptTokens: 320,
+            outputTokens: 120,
+            totalTokens: 440,
+          };
+        }
+        return {
+          content: JSON.stringify({
+            summary: 'Подобран полнометражный мультфильм Pixar 2020 года «Вперёд» (Onward).',
+            keep: [{ id: 1, tag: 'VK Видео · Полный мультфильм' }],
+          }),
+          model: 'GigaChat-2-Max',
+          promptTokens: 240,
+          outputTokens: 60,
+          totalTokens: 300,
+        };
+      },
+      collectCandidates: async ({ query, mediaType }) => {
+        seenCandidateQueries.push(query);
+        seenCandidateMediaTypes.push(mediaType);
+        return {
+          candidates: [
+            {
+              id: 'vk_onward_2020',
+              title: 'Вперёд (2020) — Полный мультфильм Pixar HD 1080p',
+              url: 'https://vkvideo.ru/video-123456_78901234',
+              platform: 'vk',
+              channel: 'МультКино HD',
+              duration: '1:42:15',
+              durationSeconds: 6135,
+              downloadableHint: 'extractor',
+            },
+            {
+              id: 'av_nyaruko',
+              title: 'Вперед! Няруко-сан',
+              url: 'https://animevost.org/tip/tv/92-haiyore.html',
+              platform: 'animevost',
+              channel: 'AnimeVost',
+              duration: '12 сер.',
+              episodesCount: 12,
+              hasEpisodes: true,
+              downloadableHint: 'extractor',
+            },
+          ],
+          sourcesUsed: ['VK Видео'],
+        };
+      },
+      discoverOpenWeb: async () => ({
+        candidates: [],
+        sourcesUsed: [],
+        parsedSitesCount: 0,
+        parsedWithEpisodesCount: 0,
+      }),
+    },
+  });
+
+  // 1. Stage 0 recon received full disambiguation options
+  assert.equal(seenReconCalls.length, 1);
+  assert.deepEqual(seenReconCalls[0].opts, {
+    expectedContentType: 'cartoon',
+    originalTitle: 'Onward',
+    year: '2020',
+  });
+
+  // 2. Stage 1 & Stage 3 prompts received the card's full plot & studio context
+  assert.ok(seenChatPrompts[0].includes('Два брата-эльфа Иэн и Барли'));
+  assert.ok(seenChatPrompts[0].includes('Страна: США'));
+  assert.ok(seenChatPrompts[1].includes('Два брата-эльфа Иэн и Барли'));
+
+  // 3. Content type stayed 'cartoon' (NEVER flipped to 'anime') and canonicalTitle stayed 'Вперёд'
+  assert.equal(response.deepAnalysis?.contentType, 'cartoon');
+  assert.equal(response.deepAnalysis?.canonicalTitle, 'Вперёд');
+  assert.ok(seenCandidateMediaTypes.every((t) => t === 'cartoon'));
+
+  // 4. Film-style cartoon queries generated (no «все серии» / «1 серия» pollution)
+  assert.ok(seenCandidateQueries.some((q) => /Вперёд\s+мультфильм/i.test(q)));
+  assert.ok(seenCandidateQueries.every((q) => !/все\s+серии|1\s+серия/i.test(q)));
+
+  // 5. Shikimori release badge & Shikimori reference link completely suppressed; Wikipedia link preserved
+  assert.ok(!response.deepAnalysis?.releaseStatusNote?.includes('Анпанман'));
+  assert.ok(!response.deepAnalysis?.referenceLinks?.some((l) => l.source === 'Shikimori'));
+  assert.ok(response.deepAnalysis?.referenceLinks?.some((l) => l.source === 'Википедия'));
+
+  // 6. Only Pixar's Onward returned, NOT AnimeVost Nyaruko-san
+  assert.equal(response.results.length, 1);
+  assert.equal(response.results[0].id, 'vk_onward_2020');
+});

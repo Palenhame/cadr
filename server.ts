@@ -33,18 +33,23 @@ import {
   startDriveOffload,
 } from './server/googleDrive.ts';
 import {
-  buildMp4HeadCacheKey,
+  buildMp4RangeCacheKey,
   buildWarmUrlKey,
   getPreviewSession,
   getWarmPreviewEntry,
+  prefetchMp4RangeInBackground,
+  prefetchNextHlsSegments,
   prefetchPreviewSession,
+  registerHlsPlaylistSegments,
   resolvePreviewSession,
   rewriteHlsManifest,
   setWarmPreviewEntry,
 } from './server/preview.ts';
 import {
   computeAdaptiveRangeWindow,
-  REMOTE_INITIAL_PROBE_BYTES,
+  computeNextSequentialRange,
+  parseContentRangeTotalBytes,
+  WarmMediaCache,
 } from './server/streamFastStart.ts';
 import {
   assertSafeExternalUrl,
@@ -90,6 +95,12 @@ async function startServer() {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '128kb' }));
+
+  const thumbnailCache = new WarmMediaCache({
+    maxTotalBytes: 16 * 1024 * 1024,
+    maxEntryBytes: 1 * 1024 * 1024,
+    ttlMs: 30 * 60 * 1000,
+  });
 
   const VALID_MEDIA_TYPES = new Set(['movie', 'anime', 'cartoon', 'series', 'video', 'music']);
 
@@ -170,12 +181,32 @@ async function startServer() {
           typeof st.country === 'string' && st.country.trim().length > 0
             ? st.country.trim().slice(0, 60)
             : undefined;
+        const episodesInfo =
+          typeof st.episodesInfo === 'string' && st.episodesInfo.trim().length > 0
+            ? st.episodesInfo.trim().slice(0, 60)
+            : undefined;
+        const description =
+          typeof st.description === 'string' && st.description.trim().length > 0
+            ? st.description.trim().slice(0, 360)
+            : undefined;
+        const matchReason =
+          typeof st.matchReason === 'string' && st.matchReason.trim().length > 0
+            ? st.matchReason.trim().slice(0, 160)
+            : undefined;
+        const searchQuery =
+          typeof st.searchQuery === 'string' && st.searchQuery.trim().length > 0
+            ? st.searchQuery.trim().slice(0, 140)
+            : undefined;
         selectedTitle = {
           title,
           ...(originalTitle ? { originalTitle } : {}),
           ...(contentType ? { contentType } : {}),
           ...(year ? { year } : {}),
           ...(country ? { country } : {}),
+          ...(episodesInfo ? { episodesInfo } : {}),
+          ...(description ? { description } : {}),
+          ...(matchReason ? { matchReason } : {}),
+          ...(searchQuery ? { searchQuery } : {}),
         };
       }
     }
@@ -578,15 +609,20 @@ async function startServer() {
           res.status(502).end();
           return;
         }
-        const rewritten = rewriteHlsManifest(manifestBody, manifestFinalUrl, session.token);
+        const isThumbProbe = req.query.thumb === '1';
+        if (!isThumbProbe) {
+          registerHlsPlaylistSegments(session, manifestBody, manifestFinalUrl);
+        }
+        const rewritten = rewriteHlsManifest(manifestBody, manifestFinalUrl, session.token, {
+          thumb: isThumbProbe,
+        });
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'private, max-age=120');
         res.send(rewritten);
         return;
       }
 
-      // Adaptive Range MP4 proxy: compact 256 KiB initial probe for instant metadata/moov parsing,
-      // then 1.5 MiB steady chunks for smooth streaming through Cloud Run 32 MiB proxy caps.
+      // Adaptive Range MP4 proxy: 512 KiB initial probe + 4 MiB steady chunks with sequential RAM read-ahead
       const rangeWindow = computeAdaptiveRangeWindow({
         rangeHeader: req.headers.range,
         mode: 'remote',
@@ -597,39 +633,72 @@ async function startServer() {
       }
       const { start, end } = rangeWindow;
 
-      // Fast path: serve initial 256 KiB MP4 header probe straight from warm RAM cache
-      if (start === 0 && end === REMOTE_INITIAL_PROBE_BYTES - 1) {
-        const warmHead = await getWarmPreviewEntry(
-          session.token,
-          buildMp4HeadCacheKey(session.token, activeStreamUrl),
+      // Fast path: serve any pre-warmed or read-ahead MP4 Range chunk straight from RAM
+      const rangeCacheKey = buildMp4RangeCacheKey(session.token, activeStreamUrl, start, end);
+      const warmChunk = await getWarmPreviewEntry(session.token, rangeCacheKey);
+      if (warmChunk) {
+        const totalBytes = parseContentRangeTotalBytes(warmChunk.contentRange);
+        const nextRange = computeNextSequentialRange(
+          start,
+          start + warmChunk.body.byteLength - 1,
+          totalBytes,
         );
-        if (warmHead) {
-          res.status(warmHead.status === 206 ? 206 : 200);
-          res.setHeader('Content-Type', warmHead.contentType || 'video/mp4');
-          res.setHeader('Accept-Ranges', 'bytes');
-          if (warmHead.contentRange) res.setHeader('Content-Range', warmHead.contentRange);
-          res.setHeader('Content-Length', String(warmHead.body.byteLength));
-          res.setHeader('Cache-Control', 'private, max-age=120');
-          res.send(warmHead.body);
-          return;
+        if (nextRange) {
+          prefetchMp4RangeInBackground(session, activeStreamUrl, nextRange.start, nextRange.end);
         }
-      }
-
-      const { response } = await safeFetch(activeStreamUrl, {
-        signal: controller.signal,
-        timeoutMs: 25000,
-        headers: {
-          ...baseHeaders,
-          Range: `bytes=${start}-${end}`,
-        },
-      });
-
-      if (!response.ok && response.status !== 206) {
-        await response.body?.cancel().catch(() => {});
-        res.status(response.status === 416 ? 416 : 502).end();
+        res.status(warmChunk.status === 206 ? 206 : 200);
+        res.setHeader('Content-Type', warmChunk.contentType || 'video/mp4');
+        res.setHeader('Accept-Ranges', 'bytes');
+        if (warmChunk.contentRange) res.setHeader('Content-Range', warmChunk.contentRange);
+        res.setHeader('Content-Length', String(warmChunk.body.byteLength));
+        res.setHeader('Cache-Control', 'private, max-age=120');
+        res.send(warmChunk.body);
         return;
       }
 
+      const candidateMp4Urls = [
+        activeStreamUrl,
+        ...(selectedVariant?.fallbackStreamUrls ?? session.fallbackStreamUrls ?? []),
+      ];
+
+      let fetchedMp4Response: Response | null = null;
+      let resolvedMp4Url = activeStreamUrl;
+      let lastMp4Status = 502;
+
+      for (const candidateUrl of candidateMp4Urls) {
+        try {
+          await assertSafeExternalUrl(candidateUrl);
+          const { response: attemptRes } = await safeFetch(candidateUrl, {
+            signal: controller.signal,
+            timeoutMs: 25000,
+            headers: {
+              ...baseHeaders,
+              Range: `bytes=${start}-${end}`,
+            },
+          });
+          const ct = (attemptRes.headers.get('content-type') || '').toLowerCase();
+          const isErrorHtml = ct.includes('text/html') || ct.includes('application/json');
+          if ((attemptRes.ok || attemptRes.status === 206) && !isErrorHtml) {
+            fetchedMp4Response = attemptRes;
+            resolvedMp4Url = candidateUrl;
+            break;
+          }
+          lastMp4Status = attemptRes.status;
+          await attemptRes.body?.cancel().catch(() => {});
+          if (attemptRes.status === 416) {
+            break;
+          }
+        } catch {
+          if (controller.signal.aborted) break;
+        }
+      }
+
+      if (!fetchedMp4Response) {
+        res.status(lastMp4Status === 416 ? 416 : 502).end();
+        return;
+      }
+
+      const response = fetchedMp4Response;
       res.status(response.status === 206 ? 206 : 200);
       res.setHeader('Content-Type', response.headers.get('content-type') || 'video/mp4');
       res.setHeader('Accept-Ranges', 'bytes');
@@ -639,6 +708,17 @@ async function startServer() {
       if (contentLength) res.setHeader('Content-Length', contentLength);
       res.setHeader('Cache-Control', 'private, max-age=120');
 
+      // Kick off background read-ahead for the next sequential MP4 chunk while streaming this chunk
+      const totalBytes = parseContentRangeTotalBytes(contentRange);
+      const servedEnd =
+        contentLength && Number.isFinite(Number(contentLength)) && Number(contentLength) > 0
+          ? start + Number(contentLength) - 1
+          : end;
+      const nextRange = computeNextSequentialRange(start, servedEnd, totalBytes);
+      if (nextRange) {
+        prefetchMp4RangeInBackground(session, resolvedMp4Url, nextRange.start, nextRange.end);
+      }
+
       if (!response.body) {
         res.end();
         return;
@@ -647,10 +727,15 @@ async function startServer() {
       const nodeStream = Readable.fromWeb(
         response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
       );
-      res.on('close', () => nodeStream.destroy());
+      res.on('error', () => {
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      });
+      res.on('close', () => {
+        if (!res.writableEnded && !nodeStream.destroyed) nodeStream.destroy();
+      });
       nodeStream.on('error', () => {
         if (!res.headersSent) res.status(502).end();
-        else res.end();
+        else if (!res.writableEnded) res.end();
       });
       nodeStream.pipe(res);
     } catch {
@@ -679,7 +764,9 @@ async function startServer() {
     try {
       await assertSafeExternalUrl(rawTarget);
 
-      // Fast path: serve warmed sub-playlist or first segment directly from RAM (coalesces with in-flight prefetch)
+      const isThumbProbe = req.query.thumb === '1';
+
+      // Fast path: serve warmed sub-playlist or read-ahead segment directly from RAM
       const warmEntry = await getWarmPreviewEntry(
         session.token,
         buildWarmUrlKey(session.token, rawTarget),
@@ -690,15 +777,21 @@ async function startServer() {
           warmCt.includes('mpegurl') ||
           new URL(warmEntry.finalUrl || rawTarget).pathname.toLowerCase().endsWith('.m3u8');
         if (warmIsPlaylist) {
-          const rewritten = rewriteHlsManifest(
-            warmEntry.body.toString('utf8'),
-            warmEntry.finalUrl || rawTarget,
-            session.token,
-          );
+          const playlistText = warmEntry.body.toString('utf8');
+          const playlistBase = warmEntry.finalUrl || rawTarget;
+          if (!isThumbProbe) {
+            registerHlsPlaylistSegments(session, playlistText, playlistBase);
+          }
+          const rewritten = rewriteHlsManifest(playlistText, playlistBase, session.token, {
+            thumb: isThumbProbe,
+          });
           res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
           res.setHeader('Cache-Control', 'private, max-age=120');
           res.send(rewritten);
           return;
+        }
+        if (!isThumbProbe) {
+          prefetchNextHlsSegments(session, rawTarget);
         }
         res.setHeader('Content-Type', warmCt || 'video/mp2t');
         res.setHeader('Content-Length', String(warmEntry.body.byteLength));
@@ -712,7 +805,7 @@ async function startServer() {
         try {
           const result = await safeFetch(rawTarget, {
             signal: controller.signal,
-            timeoutMs: 20000,
+            timeoutMs: 28000,
             headers: session.referer ? { Referer: session.referer } : undefined,
           });
           if (result.response.ok) {
@@ -747,7 +840,12 @@ async function startServer() {
           finalUrl,
           status: 200,
         });
-        const rewritten = rewriteHlsManifest(text, finalUrl, session.token);
+        if (!isThumbProbe) {
+          registerHlsPlaylistSegments(session, text, finalUrl);
+        }
+        const rewritten = rewriteHlsManifest(text, finalUrl, session.token, {
+          thumb: isThumbProbe,
+        });
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
         res.setHeader('Cache-Control', 'private, max-age=120');
         res.send(rewritten);
@@ -755,10 +853,15 @@ async function startServer() {
       }
 
       const lenHeader = response.headers.get('content-length');
-      if (lenHeader && Number(lenHeader) > 24 * 1024 * 1024) {
+      if (lenHeader && Number(lenHeader) > 48 * 1024 * 1024) {
         await response.body?.cancel().catch(() => {});
         res.status(413).end();
         return;
+      }
+
+      // Immediately prefetch the next 2 segments in parallel while streaming this segment
+      if (!isThumbProbe) {
+        prefetchNextHlsSegments(session, rawTarget);
       }
 
       res.setHeader('Content-Type', contentType || 'video/mp2t');
@@ -773,10 +876,15 @@ async function startServer() {
       const nodeStream = Readable.fromWeb(
         response.body as unknown as import('node:stream/web').ReadableStream<Uint8Array>,
       );
-      res.on('close', () => nodeStream.destroy());
+      res.on('error', () => {
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      });
+      res.on('close', () => {
+        if (!res.writableEnded && !nodeStream.destroyed) nodeStream.destroy();
+      });
       nodeStream.on('error', () => {
         if (!res.headersSent) res.status(502).end();
-        else res.end();
+        else if (!res.writableEnded) res.end();
       });
       nodeStream.pipe(res);
     } catch {
@@ -784,7 +892,7 @@ async function startServer() {
     }
   });
 
-  // --- Safe Thumbnail Proxy (avoids hotlink/referrer failures on VK/Rutube) ---
+  // --- Safe Thumbnail Proxy (avoids hotlink/referrer failures on VK/Rutube, with RAM LRU cache) ---
   app.get('/api/thumbnail', async (req, res) => {
     const rawUrl = typeof req.query.url === 'string' ? req.query.url : '';
     if (!rawUrl) {
@@ -794,25 +902,37 @@ async function startServer() {
 
     try {
       await assertSafeExternalUrl(rawUrl);
-      const { response } = await safeFetch(rawUrl, { timeoutMs: 7000 });
-      if (!response.ok) {
+      const cachedThumb = await thumbnailCache.getOrLoad(rawUrl, async () => {
+        const { response, finalUrl } = await safeFetch(rawUrl, { timeoutMs: 7000 });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          return null;
+        }
+        const contentType = (response.headers.get('content-type') || '').toLowerCase();
+        if (!contentType.startsWith('image/')) {
+          await response.body?.cancel().catch(() => {});
+          return null;
+        }
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.byteLength === 0 || buffer.byteLength > 5 * 1024 * 1024) {
+          return null;
+        }
+        return {
+          body: buffer,
+          contentType,
+          finalUrl,
+          status: 200,
+        };
+      });
+
+      if (!cachedThumb) {
         res.status(404).end();
         return;
       }
-      const contentType = (response.headers.get('content-type') || '').toLowerCase();
-      if (!contentType.startsWith('image/')) {
-        await response.body?.cancel().catch(() => {});
-        res.status(415).end();
-        return;
-      }
-      const buffer = Buffer.from(await response.arrayBuffer());
-      if (buffer.byteLength > 5 * 1024 * 1024) {
-        res.status(413).end();
-        return;
-      }
-      res.setHeader('Content-Type', contentType);
+      res.setHeader('Content-Type', cachedThumb.contentType);
+      res.setHeader('Content-Length', String(cachedThumb.body.byteLength));
       res.setHeader('Cache-Control', 'public, max-age=3600');
-      res.send(buffer);
+      res.send(cachedThumb.body);
     } catch {
       res.status(404).end();
     }
